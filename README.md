@@ -233,18 +233,18 @@ cd "$ff_src"
   --extra-cflags="-I$vmx_dir/include" \
   --extra-ldflags="-L$vmx_dir/build -Wl,-rpath,$vmx_dir/build"
 make -j4 ffmpeg ffprobe
-./ffmpeg -hide_banner -h encoder=nvvmx
-./ffmpeg -hide_banner -h decoder=nvvmx
+./ffmpeg -hide_banner -h encoder=vmx_cuda
+./ffmpeg -hide_banner -h decoder=vmx_cuda
 ```
 
-Select the CUDA implementation with `-c:v nvvmx`. FFprobe reports the stream codec as `vmx1`. AVI preserves frame boundaries, dimensions,
+Select the CUDA implementation with `-c:v vmx_cuda`. FFprobe reports the stream codec as `vmx1`. AVI preserves frame boundaries, dimensions,
 timing and the `VMX1` tag. The encoder also writes stream metadata for the
 decoder. For an 8-bit 4:2:2 file round trip:
 
 ```sh
-./ffmpeg -i input.mov -map 0:v:0 -an -c:v nvvmx -quality 80 -pix_fmt yuv422p clip.avi
+./ffmpeg -i input.mov -map 0:v:0 -an -c:v vmx_cuda -quality 80 -pix_fmt yuv422p clip.avi
 ./ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,codec_tag_string,width,height clip.avi
-./ffmpeg -c:v nvvmx -i clip.avi -c:v ffv1 decoded.mkv
+./ffmpeg -c:v vmx_cuda -i clip.avi -c:v ffv1 decoded.mkv
 ```
 
 For GPU-to-GPU decode, build FFmpeg with NVIDIA's `nv-codec-headers`
@@ -253,7 +253,7 @@ The VMX1 decoder can write 8-bit BGR0 or BGRA directly into an FFmpeg CUDA
 hardware frame. For example, pass decoded frames to NVENC:
 
 ```sh
-./ffmpeg -hwaccel cuda -hwaccel_output_format cuda -c:v nvvmx -i clip.avi -an -c:v h264_nvenc encoded.mkv
+./ffmpeg -hwaccel cuda -hwaccel_output_format cuda -c:v vmx_cuda -i clip.avi -an -c:v h264_nvenc encoded.mkv
 ```
 
 The software-frame decoder also supports 10-bit planar 4:2:2 and 8-bit 4:2:2

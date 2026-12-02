@@ -53,10 +53,10 @@ int main(int argc, char** argv)
             return 2;
         }
     }
-    const AVCodec* encCodec = avcodec_find_encoder_by_name("nvvmx");
-    const AVCodec* decCodec = avcodec_find_decoder_by_name("nvvmx");
+    const AVCodec* encCodec = avcodec_find_encoder_by_name("vmx_cuda");
+    const AVCodec* decCodec = avcodec_find_decoder_by_name("vmx_cuda");
     if (!encCodec || !decCodec) {
-        fprintf(stderr, "nvvmx codec not found; apply ffmpeg/apply.sh and rebuild\n");
+        fprintf(stderr, "vmx_cuda codec not found; apply ffmpeg/apply.sh and rebuild\n");
         return 1;
     }
 

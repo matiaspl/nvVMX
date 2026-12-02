@@ -199,7 +199,7 @@ static const AVOption vmx1_encode_options[] = {
 };
 
 static const AVClass vmx1_encode_class = {
-    .class_name = "nvvmx",
+    .class_name = "vmx_cuda",
     .item_name = av_default_item_name,
     .option = vmx1_encode_options,
     .version = LIBAVUTIL_VERSION_INT,
@@ -207,8 +207,8 @@ static const AVClass vmx1_encode_class = {
 
 static const FFCodecDefault vmx1_encode_defaults[] = { { NULL } };
 
-const FFCodec ff_nvvmx_encoder = {
-    .p.name         = "nvvmx",
+const FFCodec ff_vmx_cuda_encoder = {
+    .p.name         = "vmx_cuda",
     .p.wrapper_name = "cuda",
     CODEC_LONG_NAME("nvVMX encoder for Open Media Transport VMX1"),
     .p.type         = AVMEDIA_TYPE_VIDEO,

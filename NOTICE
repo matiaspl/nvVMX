@@ -1,0 +1,12 @@
+This project implements the VMX1 bitstream format used by Open Media Transport.
+
+The format definition, quantisation presets, colour matrices and profile table
+were derived from libvmx:
+
+    libvmx - VMX Codec
+    MIT License, Copyright (c) 2025 Open Media Transport Contributors
+    https://github.com/openmediatransport/libvmx
+
+libvmx's source code is not included here; its MIT licence text is reproduced
+in LICENSE-libvmx.txt. VMX1 is a codec format specification, and the code in
+this repository is an independent implementation of that format.

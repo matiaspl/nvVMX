@@ -7,6 +7,10 @@
 namespace vmx {
 namespace cuda {
 
+// The format's plane limit, as vmx_internal.h's MAX_PLANES; repeated here so
+// the device translation units do not have to pull in the host header.
+constexpr int MAX_PLANES = 4;
+
 void set_basis(const float* basis);     // 64 floats, row-major [u*8+x]
 void set_zigzag(const uint8_t* zigzag); // 64 bytes
 bool device_available();
@@ -100,8 +104,8 @@ void launch_entropy_encode(const EncodeStream* streams, int count, void* stream)
 struct DecodeStream {
     const uint8_t* dcIn; size_t dcLen;
     const uint8_t* acIn; size_t acLen;
-    int16_t* coeff[4];          // per plane: this slice's first coefficient block
-    int nBlocks[4];             // per plane: blocks in this 16 row slice
+    int16_t* coeff[MAX_PLANES]; // per plane: this slice's first coefficient block
+    int nBlocks[MAX_PLANES];    // per plane: blocks in this 16 row slice
     int planes;
 };
 

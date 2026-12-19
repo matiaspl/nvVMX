@@ -347,6 +347,77 @@ int benchmark()
 
 } // namespace
 
+#ifdef VMXCUDA_TESTS_DEVICE
+// The packet layout kernel's failure paths. It reports a packet that did not
+// fit by writing a length of zero, and the caller turns that into
+// ERR_BUFFER_OVERFLOW; a capacity that is enough must still give the same bytes
+// as a roomy one. The checks live on the device side of the kernel -- the
+// header, the per-stream overflow flags, and the total -- so they need a real
+// device packet buffer and an explicit capacity, which only the device encode
+// entry point takes.
+static int checkPacketOverflow(int w, int h)
+{
+    using Handle = std::unique_ptr<VMXCUDA, decltype(&vmx_cuda_destroy)>;
+    Handle enc(vmx_cuda_create_ex(w, h, 80, VMXCUDA_COLORSPACE_BT709, 4), vmx_cuda_destroy);
+    if (!enc || vmx_cuda_set_backend(enc.get(), VMXCUDA_BACKEND_CUDA)) {
+        fprintf(stderr, "  %4dx%-4d: cannot create a CUDA encoder\n", w, h);
+        return 1;
+    }
+    std::vector<uint8_t> img((size_t)w * h * 4);
+    fillBGRA(img, w, h, 0);
+
+    uint8_t* dev = nullptr;
+    const size_t roomy = (size_t)w * h * 4;
+    if (cudaMalloc((void**)&dev, roomy) != cudaSuccess) {
+        fprintf(stderr, "  %4dx%-4d: cudaMalloc failed\n", w, h);
+        return 1;
+    }
+    int failures = 0;
+    int real = -1;
+    if (vmx_cuda_encode_to_device(enc.get(), VMXCUDA_FMT_BGRA, img.data(), w * 4, dev,
+                                  (int)roomy, &real) != VMXCUDA_OK || real <= 0) {
+        fprintf(stderr, "  %4dx%-4d: full-capacity encode failed (%d)\n", w, h, real);
+        cudaFree(dev);
+        return 1;
+    }
+    std::vector<uint8_t> roomyBytes((size_t)real);
+    cudaMemcpy(roomyBytes.data(), dev, (size_t)real, cudaMemcpyDeviceToHost);
+
+    // Shorter than the header, exactly the header, one past it, failing part
+    // way through, and one byte short of the whole packet.
+    const int tooSmall[] = {1, 5, 6, real / 2, real - 1};
+    for (int capacity : tooSmall) {
+        int n = -1;
+        const int rc = vmx_cuda_encode_to_device(enc.get(), VMXCUDA_FMT_BGRA, img.data(),
+                                                 w * 4, dev, capacity, &n);
+        if (rc != VMXCUDA_ERR_BUFFER_OVERFLOW || n != 0) {
+            fprintf(stderr, "  %4dx%-4d: capacity %d gave rc %d size %d, wanted overflow and 0\n",
+                    w, h, capacity, rc, n);
+            failures++;
+        }
+    }
+    int n = -1;
+    std::vector<uint8_t> exactBytes((size_t)real, 0);
+    if (vmx_cuda_encode_to_device(enc.get(), VMXCUDA_FMT_BGRA, img.data(), w * 4, dev,
+                                  real, &n) != VMXCUDA_OK || n != real) {
+        fprintf(stderr, "  %4dx%-4d: the exact capacity was rejected (%d)\n", w, h, n);
+        failures++;
+    } else {
+        cudaMemcpy(exactBytes.data(), dev, (size_t)real, cudaMemcpyDeviceToHost);
+        if (exactBytes != roomyBytes) {
+            fprintf(stderr, "  %4dx%-4d: the exact-capacity packet differs from the roomy one\n",
+                    w, h);
+            failures++;
+        }
+    }
+    cudaFree(dev);
+    printf("  %4dx%-4d: packet %d bytes, %d capacities rejected, exact capacity %s\n",
+           w, h, real, (int)(sizeof(tooSmall) / sizeof(*tooSmall)),
+           failures ? "FAILED" : "identical");
+    return failures;
+}
+#endif
+
 int main(int argc, char** argv)
 {
     g_argc = argc; g_argv = argv;
@@ -489,6 +560,17 @@ int main(int argc, char** argv)
         }
         printf(failures ? "EQUIVALENCE FAILURES: %d\n" : "backend equivalence OK\n", failures);
     }
+
+#ifdef VMXCUDA_TESTS_DEVICE
+    if ((cmd == "verify" || cmd == "all") && devices) {
+        printf("== packet buffer overflow ==\n");
+        int failures = 0;
+        static const struct { int w, h; } sizes[] = {{320, 240}, {1920, 1080}, {3840, 2160}};
+        for (const auto& s : sizes) failures += checkPacketOverflow(s.w, s.h);
+        printf(failures ? "OVERFLOW FAILURES: %d\n" : "packet buffer overflow OK\n", failures);
+        if (failures) return 1;
+    }
+#endif
 
     if (cmd == "plane" || cmd == "all") {
         // The planar path (host buffers filled through vmx_cuda_plane_ptr) must

@@ -432,9 +432,23 @@ one-frame encoding and decoding through the libavcodec API.
   grid rather than the chain -- 270 streams against 192 schedulers -- and
   widening it means either a second pass over the bitstream or per-section
   lengths written at encode time.
-* `k_packet_layout` is the largest unexamined kernel and now the second largest
-  of any: 762 µs a frame at 2160p, ahead of entropy decode and either
-  transform. No plan item covered it until it turned up in this measurement.
+* `k_packet_layout` was the second largest kernel in the codec at 2160p -- 26.2%
+  of encode kernel time, ahead of the forward transform -- because it ran on one
+  thread, stalled 15.3 cycles per issued instruction on dependent global loads
+  with DRAM throughput at 0.03%. It is now a block-wide scan, 47x faster and
+  0.3% of encode kernel time.
+
+  It is also the project's clearest warning about its own measurements. That
+  26.2% bought **no throughput** at the queue depth the library ships with: a
+  one-thread kernel occupies one SM and leaves 47 for the other frames in
+  flight, and `nsys` sums kernel durations whether or not they overlap. With
+  one frame in flight the kernel time saved and the frame time saved agree to
+  within 2 µs (305 against 303); with three, the same 791 µs of kernel time
+  buys 12 µs of frame. The change is worth a third of the per-frame encode
+  *latency* at 2160p, which matters for a live transport, and nothing for
+  throughput. A share of summed kernel time says what to profile next, never
+  what a change will be worth. See
+  `docs/benchmarks/2026-12-19-rtx4000ada-packet-layout.md`.
 * OMT transport is out of scope: this is the codec, not the network layer.
 
 ## Licence

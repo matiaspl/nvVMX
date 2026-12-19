@@ -22,6 +22,10 @@
 
 namespace vmx {
 
+// cuda/vmx_cuda_common.h repeats this for the device translation units, which
+// do not include vmx_internal.h. This is the only place both are visible.
+static_assert(cuda::MAX_PLANES == MAX_PLANES, "plane limit out of step");
+
 namespace {
 
 #define CUDA_CHECK(expr)                                                       \

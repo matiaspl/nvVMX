@@ -544,19 +544,87 @@ Not performance, but found here and worth recording.
     against 199.3 and 205.5. A change that measures as nothing is not always
     worth nothing; it can be worth nothing yet.
 
-30. [ ] **`k_packet_layout`.** Found while measuring item 29 and covered by no
-    item in this plan. At 2160p pattern 2 it is 762 µs a frame -- the second
-    largest kernel in the whole codec now, ahead of entropy decode (740 µs) and
-    either transform (542 and 457). Unprofiled.
+30. [x] **`k_packet_layout` ran on one thread.** Found while measuring item
+    29 and covered by no item in this plan. Profiled and fixed 2026-12-19
+    ([packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md)).
+
+    `launch_pack_packet` launches it `<<<1, 1>>>`: one thread, on a GPU with 48
+    SMs and 192 schedulers. Its comment says "only the prefix calculation is
+    serial", which is true of the *data* but not of the work -- a prefix sum is
+    a scan, and a scan parallelises.
+
+    | | 1080p | 2160p |
+    | --- | ---: | ---: |
+    | `ncu`, isolated | 190 µs | 375 µs |
+    | `nsys`, depth 1 | 96 µs | 312 µs |
+    | `nsys`, depth 3 | **156 µs** | **798 µs** |
+    | share of encode kernel time, depth 3 | 15.9% | **26.2%** |
+    | instructions | 15,185 | 30,059 |
+
+    At 2160p depth 3 it is the second largest kernel in the codec, behind
+    `k_entropy_encode` (1466 µs) and ahead of `k_fdct_quant` (536).
+
+    What it is doing is waiting. `long_scoreboard` is **15.3 cycles of stall per
+    issued instruction** at both sizes, `wait` another 2.0; at 18.7 cycles an
+    instruction over 30,059 instructions that is the whole 375 µs. DRAM
+    throughput is 0.03%. The L1 sector hit rate is 78%, so this is not a miss
+    problem -- a dependent load on a single thread costs its full latency even
+    out of cache, because there is no second warp to issue in the gap.
+
+    The depth-1 and depth-3 rows are the other half of it: 312 µs becomes 798
+    µs, 2.6x worse, purely from sharing the machine with the other frames'
+    kernels. A latency-bound single thread has nothing to hide contention
+    behind, so this kernel got *relatively* worse as a share of the frame
+    (12.7% to 26.2%) precisely because item 18 made everything around it
+    busier.
+
+    The inner loop is two dependent global loads deep: `EncodeStream::lengths`
+    is a pointer, so `streams[i].lengths[ac]` loads the pointer from a 56-byte
+    stride and then the length through it. That happens `2 * slices * planes`
+    times -- 1080 times for a 2160p frame with four planes -- strictly one
+    after another.
+
+    Replaced by one block of 256 threads and a block-wide exclusive scan over
+    the `2 * slices * (planes + 1)` terms (the `+ 1` is each slice's own
+    four-byte section length), with the two early returns becoming an OR
+    reduction over the overflow flags and one comparison of the total against
+    `capacity`. The kernel is **33.7x** faster at 1080p and **46.7x** at 2160p
+    (375 to 8.03 µs isolated), and its share of encode kernel time falls from
+    26.2% to 0.3% at 2160p depth 3.
+
+    **And it bought no throughput at depth 3.** The decode column of the same
+    measurement, which this kernel does not touch, moves -5.0% to +1.3%, so the
+    depth-3 encode column's +0.6% to +2.4% is inside the noise. The gain is
+    +6.1% to +7.5% at depth 1 and nothing at depth 3, because a one-thread
+    kernel occupies one SM and leaves 47 for the other frames in flight, and
+    `nsys` sums kernel durations whether or not they overlap. At 2160p depth 1
+    the kernel time saved (305 µs) and the frame time saved (303 µs) agree to
+    within 2 µs; at depth 3 the same 791 µs of kernel time buys 12 µs of frame.
+
+    So the item is worth a third of the per-frame encode **latency** at 2160p,
+    which a live transport cares about, and no throughput at the queue depth
+    the library ships with. The lesson generalises and revises how the table in
+    item 29 should be read: a share of summed kernel time says what to profile
+    next, never what a change will be worth. Only wall time at the depth the
+    thing runs at says that.
 
 31. [ ] **The colour conversions.** `k_planar_to_bgra` is 17.3% of decode
     kernel time at 2160p pattern 2 (251 µs) and `k_bgra_to_planar` 203 µs on
     the encode side, both now larger relative shares than before the transform
     work. Items 4-7 touch the copies around them but not the kernels.
 
+32. [ ] **`lens` has a word per stream that nothing writes.** Found with
+    `compute-sanitizer --tool initcheck` while checking item 30, and
+    pre-existing -- the baseline build reports the same 60 at 320x240.
+    `Slot::lens` holds four words per stream; the entropy encoder writes three
+    (DC bytes, AC bytes, overflow flag) and `runEntropyEncode` copies the whole
+    array back to the host, which reads only those three. Harmless, but 60
+    reports at the smallest test size will mask a real one. A `cudaMemsetAsync`
+    at allocation, or a narrower copy, closes it.
+
 ## Suggested order
 
-Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26, 28 and 29
+Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26 and 28-30
 ([baseline](benchmarks/2026-12-16-rtx4000ada-baseline.md),
 [encode](benchmarks/2026-12-16-rtx4000ada-warp-entropy-encode.md),
 [decode](benchmarks/2026-12-16-rtx4000ada-decode-reader.md),
@@ -564,32 +632,35 @@ Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26, 28 and 29
 [device input](benchmarks/2026-12-17-rtx4000ada-device-input-encode.md),
 [planar device decode](benchmarks/2026-12-17-rtx4000ada-device-planar-decode.md),
 [per-codeword cost](benchmarks/2026-12-17-rtx4000ada-codeword-cost.md),
-[transform tables](benchmarks/2026-12-19-rtx4000ada-transform-tables.md)).
+[transform tables](benchmarks/2026-12-19-rtx4000ada-transform-tables.md),
+[packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md)).
 
-1. Done: items 1, 3, 8, 9, 10, 12, 14, 18, 20, 21, 24, 25, 26, 28 and 29;
+1. Done: items 1, 3, 8, 9, 10, 12, 14, 18, 20, 21, 24, 25, 26, 28, 29 and 30;
    item 2 in part. Items 19 and 24 were assessed and dropped without
    implementing: both would cost less than the run-to-run spread. **Items 13,
    15, 16 and 17 are dropped on measurement**, not deferred -- each has its
    figures under its own entry.
-2. **Item 30, `k_packet_layout`.** The largest unexamined kernel in the codec
-   and now the second largest of any: 762 µs a frame at 2160p pattern 2,
-   against entropy decode's 740 and the forward transform's 542. Nothing is
-   known about why; profile it before guessing, which is the lesson items 14-17
-   taught at the cost of a day.
-3. Items 4, 5, 6 and 7. Encode copies now rival encode kernels at 2160p 10-bit
-   through FFmpeg (2.268 ms of copies against 2.240 ms of kernels).
-4. **Item 31, the colour conversions**, which items 4-7 approach from the copy
+2. Items 4, 5, 6 and 7, moved up now that item 30 is done. Encode copies rival
+   encode kernels at 2160p 10-bit through FFmpeg (2.268 ms of copies against
+   2.240 ms of kernels), and unlike item 30 these are on the host's critical
+   path at every queue depth.
+3. **Item 31, the colour conversions**, which items 4-7 approach from the copy
    side without touching the kernels.
-5. The entropy decoder, for a third time, only with a different lever. It is
-   51-88% of decode kernel time again now that the transform has moved out of
-   the way, but item 28 left it a 45-instruction dependent chain a codeword on
-   a grid of 270 streams against 192 schedulers. The remaining factor is in the
-   grid, not the chain: splitting a slice's AC section across threads needs
-   either a second pass over the bitstream or lengths written at encode time,
-   and both change the format or add a kernel. Worth designing properly rather
-   than squeezing further.
-6. Item 27, if a ten-bit device-memory source turns up; its cheap half is a
+4. The entropy decoder, for a third time, only with a different lever. It is
+   51-88% of decode kernel time now that the transform has moved out of the
+   way, though item 30 is a warning about reading that figure as headroom --
+   check it against decode wall time at depth 3 before committing to the work.
+   Item 28 left it a 45-instruction dependent chain a codeword on a grid of 270
+   streams against 192 schedulers. The remaining factor is in the grid, not the
+   chain: splitting a slice's AC section across threads needs either a second
+   pass over the bitstream or lengths written at encode time, and both change
+   the format or add a kernel. Worth designing properly rather than squeezing
+   further. Unlike `k_packet_layout` this kernel does fill the machine, so its
+   time is unlikely to be hiding behind anything.
+5. Item 27, if a ten-bit device-memory source turns up; its cheap half is a
    shift parameter on one kernel.
+6. Item 32 whenever something else touches that allocation; it is a one-line
+   memset and only costs a misleading sanitizer report until then.
 7. Item 11 last.
 8. Items 22 and 23 are correctness, not speed; schedule them on their own
    merits.

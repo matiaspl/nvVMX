@@ -274,43 +274,141 @@ __global__ void k_pack_payload(const EncodeStream* streams, const PayloadOffsets
     for (uint32_t k = threadIdx.x; k < bytes; k += blockDim.x) dst[k] = src[k];
 }
 
-// Only the prefix calculation is serial. The following grid copies the payloads.
-__global__ void k_packet_layout(const EncodeStream* streams, PayloadOffsets* offsets,
-                                int slices, int planes, PacketHeader header, uint8_t* dst,
-                                size_t capacity, uint32_t* result)
+// The packet's layout is a prefix sum over the per-slice section lengths, and
+// a prefix sum is a scan. One thread per slice section reads that section's
+// plane lengths, the block scans the sections, and every offset and section
+// length field is then written in parallel. The serial version this replaces
+// walked 2 * slices * planes dependent global loads on a single thread -- 1080
+// of them for a 2160p frame with four planes, nothing to overlap them with, and
+// 15.3 cycles of stall per issued instruction to show for it.
+//
+// The terms are summed in the order the serial version walked them -- for each
+// section, its own four-byte length field and then one term per plane, DC
+// sections before AC -- so the offsets come out identical by construction.
+constexpr int layoutThreads = 256;
+constexpr int layoutWarps = layoutThreads / 32;
+
+__global__ __launch_bounds__(layoutThreads)
+void k_packet_layout(const EncodeStream* streams, PayloadOffsets* offsets,
+                     int slices, int planes, PacketHeader header, uint8_t* dst,
+                     size_t capacity, uint32_t* result)
 {
-    result[0] = 0;
-    result[1] = 0;
-    size_t pos = header.length;
-    if (pos > capacity) return;
-    for (int i = 0; i < header.length; ++i) dst[i] = header.data[i];
-    for (int ac = 0; ac < 2; ++ac) {
-        for (int slice = 0; slice < slices; ++slice) {
-            size_t prefix = pos;
-            pos += 4;
-            for (int p = 0; p < planes; ++p) {
-                int i = slice * planes + p;
-                if (streams[i].lengths[2]) return;
-                if (ac) offsets[i].ac = pos;
-                else offsets[i].dc = pos;
-                pos += streams[i].lengths[ac];
-            }
-            if (pos > capacity) return;
-            uint32_t len = (uint32_t)(pos - prefix - 4);
-            for (int b = 0; b < 4; ++b) dst[prefix + b] = (uint8_t)(len >> (8 * b));
-        }
-        // The DC section ends here, which is what a 1/8 preview needs.
-        if (!ac) result[1] = (uint32_t)pos;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+
+    __shared__ unsigned long long sWarp[layoutWarps];
+    __shared__ unsigned long long sCarry;
+    __shared__ unsigned long long sDcEnd;
+    __shared__ int sBad;
+
+    if (tid == 0) {
+        result[0] = 0;
+        result[1] = 0;
+        sCarry = (unsigned long long)header.length;
+        sDcEnd = (unsigned long long)header.length;   // if there are no slices
+        sBad = 0;
     }
-    result[0] = (uint32_t)pos;
+    __syncthreads();
+
+    // Two of the serial version's three early returns, hoisted: a header that
+    // does not fit, and any stream that overflowed its arena. The third -- the
+    // packet outgrowing the caller's buffer -- can only be known from the
+    // total, so it is checked at the end.
+    const int nStreams = slices * planes;
+    int bad = ((size_t)header.length > capacity || planes > MAX_PLANES) ? 1 : 0;
+    for (int i = tid; i < nStreams; i += layoutThreads)
+        if (streams[i].lengths[2]) bad = 1;
+    if (bad) atomicOr(&sBad, 1);
+    __syncthreads();
+    if (sBad) return;
+
+    for (int i = tid; i < header.length; i += layoutThreads) dst[i] = header.data[i];
+
+    const int sections = 2 * slices;        // the DC sections, then the AC ones
+
+    for (int base = 0; base < sections; base += layoutThreads) {
+        const int sec = base + tid;
+        const int ac = sec >= slices;
+        const int slice = sec - (ac ? slices : 0);
+
+        // This section's own length field, then its planes. The loops below run
+        // to MAX_PLANES rather than to `planes` so that the bound is a compile
+        // time constant and the unrolled copies index `len` with a constant:
+        // written against the runtime count instead, the array lands on the
+        // stack and every read of it goes to local memory.
+        uint32_t len[MAX_PLANES] = {0, 0, 0, 0};
+        unsigned long long v = 0;
+        if (sec < sections) {
+            v = 4;
+#pragma unroll
+            for (int p = 0; p < MAX_PLANES; ++p) {
+                const uint32_t bytes = p < planes ? streams[slice * planes + p].lengths[ac] : 0u;
+                len[p] = bytes;
+                v += bytes;
+            }
+        }
+
+        // Block-wide inclusive scan of v, carried across chunks in sCarry.
+        unsigned long long x = v;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const unsigned long long y = __shfl_up_sync(0xffffffffu, x, d);
+            if (lane >= d) x += y;
+        }
+        if (lane == 31) sWarp[warp] = x;
+        __syncthreads();
+        if (tid == 0) {
+            unsigned long long run = sCarry;
+            for (int w = 0; w < layoutWarps; ++w) {
+                const unsigned long long t = sWarp[w];
+                sWarp[w] = run;
+                run += t;
+            }
+            sCarry = run;
+        }
+        __syncthreads();
+        // Exclusive prefix: the chunk's carry, this warp's base within it, and
+        // the lanes before this one.
+        const unsigned long long pos = sWarp[warp] + (x - v);
+
+        if (sec < sections) {
+            // The four-byte field holds the section's payload length, which is
+            // its own term less the four bytes of the field itself.
+            const uint32_t sectionLen = (uint32_t)(v - 4);
+            if (pos + 4 <= capacity) {
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+                    dst[pos + b] = (uint8_t)(sectionLen >> (8 * b));
+            }
+            unsigned long long at = pos + 4;
+#pragma unroll
+            for (int p = 0; p < MAX_PLANES; ++p) {
+                if (p < planes) {
+                    const int i = slice * planes + p;
+                    if (ac) offsets[i].ac = (size_t)at;
+                    else    offsets[i].dc = (size_t)at;
+                    at += len[p];
+                }
+            }
+            // The DC section ends where the first AC section starts, which is
+            // what a 1/8 preview needs.
+            if (sec == slices - 1) sDcEnd = at;
+        }
+        __syncthreads();      // sWarp and sCarry are reused by the next chunk
+    }
+
+    if (tid == 0 && sCarry <= capacity) {
+        result[0] = (uint32_t)sCarry;
+        result[1] = (uint32_t)sDcEnd;
+    }
 }
 
 void launch_pack_packet(const EncodeStream* streams, PayloadOffsets* offsets, int slices,
                         int planes, PacketHeader header, uint8_t* dst, int capacity,
                         uint32_t* result, void* stream)
 {
-    k_packet_layout<<<1, 1, 0, (cudaStream_t)stream>>>(streams, offsets, slices, planes,
-                                                        header, dst, capacity, result);
+    k_packet_layout<<<1, layoutThreads, 0, (cudaStream_t)stream>>>(
+        streams, offsets, slices, planes, header, dst, capacity, result);
     k_pack_payload<<<dim3(slices * planes, 2), 128, 0, (cudaStream_t)stream>>>(
         streams, offsets, dst, result);
 }

@@ -97,6 +97,8 @@ enum Err {
     ERR_INVALID_PARAMETERS,
     ERR_NOT_IMPLEMENTED,
     ERR_CUDA,
+    ERR_QUEUE_FULL,     // submit: as many frames are in flight as the depth allows
+    ERR_QUEUE_EMPTY,    // retrieve: nothing has been submitted
 };
 
 enum Backend {

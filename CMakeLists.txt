@@ -116,6 +116,17 @@ if(VMXCUDA_WITH_TESTS)
   # GPU verification and benchmark; reports "no CUDA device" without a GPU.
   add_executable(vmx_gpu_tests tests/vmx_gpu_tests.cpp)
   target_link_libraries(vmx_gpu_tests PRIVATE nvvmx)
+  # The device-memory cases allocate their own CUDA buffers, as any caller of
+  # the device entry points must, so they need the runtime's own header.
+  if(VMXCUDA_WITH_CUDA AND (VMXCUDA_CUDA_CLANG OR CMAKE_CUDA_COMPILER))
+    target_compile_definitions(vmx_gpu_tests PRIVATE VMXCUDA_TESTS_CUDA=1)
+    if(VMXCUDA_CUDA_CLANG)
+      target_include_directories(vmx_gpu_tests PRIVATE ${VMXCUDA_CUDA_PATH}/include)
+      target_link_libraries(vmx_gpu_tests PRIVATE ${VMXCUDA_CUDART})
+    else()
+      target_link_libraries(vmx_gpu_tests PRIVATE CUDA::cudart)
+    endif()
+  endif()
 endif()
 
 # ---- optional parity harness against libvmx --------------------------------

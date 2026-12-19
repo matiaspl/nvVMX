@@ -59,6 +59,72 @@ Err convertPackedCuda(VMXCUDA* inst, int format, const uint8_t* src, int stride)
     }
 }
 
+// Widen or narrow the caller's planes on the host. Only the CPU backend needs
+// this; the CUDA backend does the same work in a kernel.
+void widen_planes_host(Codec& c, int bytesPerSample, const uint8_t* const* data,
+                       const int* stride)
+{
+    for (int p = 0; p < c.plane_count(); p++) {
+        if (!data[p]) continue;
+        const int w = c.plane_width(p), h = c.plane_height(p);
+        uint16_t* dst = c.plane_data(p);
+        const int dstStride = c.plane_stride(p);
+        for (int y = 0; y < h; y++) {
+            uint16_t* d = dst + (size_t)y * dstStride;
+            if (bytesPerSample == 1) {
+                const uint8_t* s = data[p] + (size_t)y * stride[p];
+                for (int x = 0; x < w; x++) d[x] = s[x];
+            } else {
+                const uint8_t* row = data[p] + (size_t)y * stride[p];
+                const uint16_t* s = (const uint16_t*)row;
+                for (int x = 0; x < w; x++) d[x] = s[x];
+            }
+        }
+    }
+}
+
+void narrow_planes_host(Codec& c, int bytesPerSample, uint8_t* const* data,
+                        const int* stride, int clampTo)
+{
+    const bool clamp = clampTo > 0 && clampTo < 65535;
+    for (int p = 0; p < c.plane_count(); p++) {
+        if (!data[p]) continue;
+        const int w = c.plane_width(p), h = c.plane_height(p);
+        const uint16_t* src = c.plane_data(p);
+        const int srcStride = c.plane_stride(p);
+        for (int y = 0; y < h; y++) {
+            const uint16_t* s = src + (size_t)y * srcStride;
+            if (bytesPerSample == 1) {
+                uint8_t* d = data[p] + (size_t)y * stride[p];
+                for (int x = 0; x < w; x++) {
+                    int v = s[x];
+                    d[x] = (uint8_t)(clamp && v > clampTo ? clampTo : v);
+                }
+            } else {
+                uint16_t* d = (uint16_t*)(data[p] + (size_t)y * stride[p]);
+                for (int x = 0; x < w; x++) {
+                    int v = s[x];
+                    d[x] = (uint16_t)(clamp && v > clampTo ? clampTo : v);
+                }
+            }
+        }
+    }
+}
+
+// Check the caller's plane table against the instance's geometry.
+template <typename Sample>
+int check_planes(Codec& c, int bytesPerSample, Sample* const* data, const int* stride)
+{
+    if (!data || !stride) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    if (bytesPerSample != 1 && bytesPerSample != 2) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    for (int p = 0; p < c.plane_count(); p++) {
+        if (p == 3 && !data[3]) continue;   // alpha is optional
+        if (!data[p]) return VMXCUDA_ERR_INVALID_PARAMETERS;
+        if (stride[p] < c.plane_width(p) * bytesPerSample) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    }
+    return VMXCUDA_OK;
+}
+
 // Common tail for every encoder: convert, transform, entropy code.
 int finishEncode(VMXCUDA* inst, int interlaced)
 {
@@ -71,6 +137,32 @@ int finishEncode(VMXCUDA* inst, int interlaced)
     if (e) return toErr(e);
     inst->interlaced = interlaced;
     return VMXCUDA_OK;
+}
+
+bool pipelined(VMXCUDA* inst)
+{
+    return inst && inst->cuda && inst->backend == VMXCUDA_BACKEND_CUDA;
+}
+
+// Ten-bit content is carried as 10-bit samples in the 16-bit planes; the
+// packed encoders decide it from the format, as their synchronous siblings do.
+void set_depth_for_format(Codec& c, int format)
+{
+    c.set_ten_bit(format == VMXCUDA_FMT_PA16 || format == VMXCUDA_FMT_P216);
+}
+
+int submit_decode(VMXCUDA* inst, const uint8_t* data, int dataLen, DecodeRequest& req)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    if (!data || dataLen <= 0) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    // Parse the container but leave the payload where it is: the backend
+    // uploads the packet as it stands and decodes each slice in place.
+    Err e = inst->codec->load(data, (size_t)dataLen, false);
+    if (e) return toErr(e);
+    req.packet = data;
+    req.packetLen = (size_t)dataLen;
+    return toErr(inst->cuda->decode_submit(*inst->codec, req));
 }
 
 int finishDecode(VMXCUDA* inst)
@@ -358,6 +450,47 @@ int vmx_cuda_download_planes(VMXCUDA* inst)
     return toErr(inst->cuda->download_planes(*inst->codec));
 }
 
+int vmx_cuda_encode_from_planes(VMXCUDA* inst, int bytesPerSample,
+                                const uint8_t* const* data, const int* stride,
+                                int interlaced)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    Codec& c = *inst->codec;
+    if (int e = check_planes(c, bytesPerSample, data, stride)) return e;
+    if (inst->cuda && inst->backend != VMXCUDA_BACKEND_CPU) {
+        int e = toErr(inst->cuda->upload_planes_native(c, bytesPerSample, data, stride));
+        if (e) return e;
+    } else {
+        widen_planes_host(c, bytesPerSample, data, stride);
+    }
+    return finishEncode(inst, interlaced);
+}
+
+int vmx_cuda_decode_to_planes(VMXCUDA* inst, int bytesPerSample, uint8_t* const* data,
+                              const int* stride, int clampTo)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    Codec& c = *inst->codec;
+    if (int e = check_planes(c, bytesPerSample, data, stride)) return e;
+    if (inst->cuda && inst->backend != VMXCUDA_BACKEND_CPU)
+        return toErr(inst->cuda->download_planes_native(c, bytesPerSample, data, stride,
+                                                        clampTo));
+    narrow_planes_host(c, bytesPerSample, data, stride, clampTo);
+    return VMXCUDA_OK;
+}
+
+int vmx_cuda_decode_planes_to_device(VMXCUDA* inst, int bytesPerSample,
+                                     uint8_t* const* data, const int* stride, int clampTo)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!inst->cuda || inst->backend == VMXCUDA_BACKEND_CPU)
+        return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    Codec& c = *inst->codec;
+    if (int e = check_planes(c, bytesPerSample, data, stride)) return e;
+    return toErr(inst->cuda->download_planes_native(c, bytesPerSample, data, stride, clampTo,
+                                                    true));
+}
+
 // ------------------------------------------------------------ compressed data
 
 int vmx_cuda_encode_to_device(VMXCUDA* inst, int format, const uint8_t* src, int stride,
@@ -500,7 +633,198 @@ int vmx_cuda_decode_preview_uyvy(VMXCUDA* inst, uint8_t* dst, int stride)
     return VMXCUDA_OK;
 }
 
+// ------------------------------------------------------------ frames in flight
+
+int vmx_cuda_set_queue_depth(VMXCUDA* inst, int depth)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return depth == 1 ? VMXCUDA_OK : VMXCUDA_ERR_NOT_IMPLEMENTED;
+    return toErr(inst->cuda->set_queue_depth(*inst->codec, depth));
+}
+
+int vmx_cuda_queue_depth(VMXCUDA* inst)
+{
+    return pipelined(inst) ? inst->cuda->queue_depth() : 1;
+}
+
+int vmx_cuda_encode_in_flight(VMXCUDA* inst)
+{
+    return pipelined(inst) ? inst->cuda->in_flight() : 0;
+}
+
+int vmx_cuda_decode_in_flight(VMXCUDA* inst) { return vmx_cuda_encode_in_flight(inst); }
+
+int vmx_cuda_encode_submit_packed(VMXCUDA* inst, int format, const uint8_t* src, int stride,
+                                  int interlaced)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    if (!src) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    Codec& c = *inst->codec;
+    // The 4:2:0 formats name one plane per pointer; given a single pointer
+    // their planes follow one another behind it, as a packed image does.
+    const bool rgb = format == VMXCUDA_FMT_BGRA || format == VMXCUDA_FMT_BGRX;
+    const bool byte = format == VMXCUDA_FMT_NV12 || format == VMXCUDA_FMT_YV12;
+    if (stride < c.width() * (rgb ? 4 : byte ? 1 : 2)) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    if (!rgb && !byte && (stride % 2)) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    set_depth_for_format(c, format);
+    EncodeRequest req;
+    req.format = format;
+    req.data[0] = src;
+    req.stride[0] = stride;
+    req.interlaced = interlaced;
+    int e = toErr(inst->cuda->encode_submit(c, req));
+    if (!e) inst->interlaced = interlaced;
+    return e;
+}
+
+int vmx_cuda_encode_submit_planes(VMXCUDA* inst, int bytesPerSample,
+                                  const uint8_t* const* data, const int* stride,
+                                  int interlaced)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    Codec& c = *inst->codec;
+    if (int e = check_planes(c, bytesPerSample, data, stride)) return e;
+    EncodeRequest req;
+    req.bytesPerSample = bytesPerSample;
+    for (int p = 0; p < 4; p++) { req.data[p] = data[p]; req.stride[p] = stride[p]; }
+    req.interlaced = interlaced;
+    int e = toErr(inst->cuda->encode_submit(c, req));
+    if (!e) inst->interlaced = interlaced;
+    return e;
+}
+
+int vmx_cuda_encode_submit_planar(VMXCUDA* inst, int interlaced)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    EncodeRequest req;
+    req.interlaced = interlaced;
+    int e = toErr(inst->cuda->encode_submit(*inst->codec, req));
+    if (!e) inst->interlaced = interlaced;
+    return e;
+}
+
+int vmx_cuda_encode_submit_device(VMXCUDA* inst, int format, const uint8_t* const* data,
+                                  const int* stride, int interlaced, void* stream)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    if (!data || !data[0] || !stride) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    Codec& c = *inst->codec;
+    const bool rgb = format == VMXCUDA_FMT_BGRA || format == VMXCUDA_FMT_BGRX;
+    const bool wide = format == VMXCUDA_FMT_P216 || format == VMXCUDA_FMT_PA16;
+    const bool byte = format == VMXCUDA_FMT_NV12 || format == VMXCUDA_FMT_YV12;
+    if (stride[0] < c.width() * (rgb ? 4 : wide ? 2 : byte ? 1 : 2))
+        return VMXCUDA_ERR_INVALID_PARAMETERS;
+    if (!rgb && !byte && (stride[0] % 2)) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    set_depth_for_format(c, format);
+    EncodeRequest req;
+    req.format = format;
+    for (int p = 0; p < 4; p++) { req.data[p] = data[p]; req.stride[p] = stride[p]; }
+    req.interlaced = interlaced;
+    req.deviceInput = true;
+    req.srcStream = stream;
+    int e = toErr(inst->cuda->encode_submit(c, req));
+    if (!e) inst->interlaced = interlaced;
+    return e;
+}
+
+int vmx_cuda_encode_submit_device_planes(VMXCUDA* inst, int bytesPerSample,
+                                         const uint8_t* const* data, const int* stride,
+                                         int interlaced, void* stream)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    Codec& c = *inst->codec;
+    if (int e = check_planes(c, bytesPerSample, data, stride)) return e;
+    EncodeRequest req;
+    req.bytesPerSample = bytesPerSample;
+    for (int p = 0; p < 4; p++) { req.data[p] = data[p]; req.stride[p] = stride[p]; }
+    req.interlaced = interlaced;
+    req.deviceInput = true;
+    req.srcStream = stream;
+    int e = toErr(inst->cuda->encode_submit(c, req));
+    if (!e) inst->interlaced = interlaced;
+    return e;
+}
+
+int vmx_cuda_encode_retrieve(VMXCUDA* inst, uint8_t* dst, int maxLen, int* bytes)
+{
+    if (!bytes) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    *bytes = 0;
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    if (!dst || maxLen <= 0) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    int e = toErr(inst->cuda->encode_retrieve(*inst->codec, dst, maxLen, bytes));
+    if (!e) inst->lastFrameBytes = *bytes;
+    return e;
+}
+
+int vmx_cuda_decode_submit_packed(VMXCUDA* inst, const uint8_t* data, int dataLen, int format,
+                                  uint8_t* dst, int stride)
+{
+    if (!dst) return VMXCUDA_ERR_INVALID_PARAMETERS;
+    DecodeRequest req;
+    req.format = format;
+    req.dst[0] = dst;
+    req.stride[0] = stride;
+    return submit_decode(inst, data, dataLen, req);
+}
+
+int vmx_cuda_decode_submit_to_device(VMXCUDA* inst, const uint8_t* data, int dataLen,
+                                     int format, uint8_t* devicePixels, int stride)
+{
+    if (!inst || !devicePixels || stride < inst->width * 4 ||
+        (format != VMXCUDA_FMT_BGRX && format != VMXCUDA_FMT_BGRA))
+        return VMXCUDA_ERR_INVALID_PARAMETERS;
+    DecodeRequest req;
+    req.format = format;
+    req.dst[0] = devicePixels;
+    req.stride[0] = stride;
+    req.deviceOutput = true;
+    return submit_decode(inst, data, dataLen, req);
+}
+
+int vmx_cuda_decode_submit_to_planes(VMXCUDA* inst, const uint8_t* data, int dataLen,
+                                     int bytesPerSample, uint8_t* const* planes,
+                                     const int* stride, int clampTo)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (int e = check_planes(*inst->codec, bytesPerSample, planes, stride)) return e;
+    DecodeRequest req;
+    req.bytesPerSample = bytesPerSample;
+    req.clampTo = clampTo;
+    for (int p = 0; p < 4; p++) { req.dst[p] = planes[p]; req.stride[p] = stride[p]; }
+    return submit_decode(inst, data, dataLen, req);
+}
+
+int vmx_cuda_decode_submit_planes_to_device(VMXCUDA* inst, const uint8_t* data, int dataLen,
+                                            int bytesPerSample, uint8_t* const* planes,
+                                            const int* stride, int clampTo)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!inst->cuda || inst->backend == VMXCUDA_BACKEND_CPU)
+        return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    if (int e = check_planes(*inst->codec, bytesPerSample, planes, stride)) return e;
+    DecodeRequest req;
+    req.bytesPerSample = bytesPerSample;
+    req.clampTo = clampTo;
+    req.deviceOutput = true;
+    for (int p = 0; p < 4; p++) { req.dst[p] = planes[p]; req.stride[p] = stride[p]; }
+    return submit_decode(inst, data, dataLen, req);
+}
+
+int vmx_cuda_decode_retrieve(VMXCUDA* inst)
+{
+    if (!inst) return VMXCUDA_ERR_INVALID_INSTANCE;
+    if (!pipelined(inst)) return VMXCUDA_ERR_NOT_IMPLEMENTED;
+    return toErr(inst->cuda->decode_retrieve(*inst->codec));
+}
+
 // ---------------------------------------------------------------- zero copy
+
 
 uint16_t* vmx_cuda_plane_ptr(VMXCUDA* inst, int plane)
 {

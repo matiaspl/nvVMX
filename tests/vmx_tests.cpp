@@ -141,6 +141,149 @@ static void test_preview()
     vmx_cuda_destroy(d);
 }
 
+// vmx_cuda_encode_from_planes / vmx_cuda_decode_to_planes move the caller's
+// widening and narrowing pass onto the backend; they must not change its
+// result. Both are compared against the loops they replace, with strides
+// wider than the image so the padding is exercised too.
+static void test_native_planes(int bytesPerSample, int planes)
+{
+    char label[64];
+    const int w = 128, h = 64, cw = w / 2;
+    const int maxv = (bytesPerSample == 1) ? 255 : 1023;
+    const int clampTo = (bytesPerSample == 1) ? 0 : 1023;
+    const int highDepth = (bytesPerSample == 2);
+    const int stride[4] = { (w + 7) * bytesPerSample, (cw + 3) * bytesPerSample,
+                            (cw + 3) * bytesPerSample, (w + 5) * bytesPerSample };
+
+    std::vector<uint8_t> src[4], refOut[4], newOut[4];
+    for (int p = 0; p < 4; p++) {
+        src[p].assign((size_t)stride[p] * h, 0);
+        refOut[p].assign((size_t)stride[p] * h, 0xa5);
+        newOut[p].assign((size_t)stride[p] * h, 0x5a);
+        const int pw = (p == 1 || p == 2) ? cw : w;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < pw; x++) {
+                const int v = (x * 7 + y * 13 + p * 29) % (maxv + 1);
+                uint8_t* row = src[p].data() + (size_t)y * stride[p];
+                if (bytesPerSample == 1) row[x] = (uint8_t)v;
+                else ((uint16_t*)row)[x] = (uint16_t)v;
+            }
+    }
+    const uint8_t* in[4] = { src[0].data(), src[1].data(), src[2].data(),
+                             planes == 4 ? src[3].data() : nullptr };
+
+    // Reference encode: fill the host planes by hand, as the FFmpeg wrapper did.
+    VMXCUDA* a = vmx_cuda_create_ex(w, h, VMXCUDA_PROFILE_HQ, VMXCUDA_COLORSPACE_BT709, planes);
+    VMXCUDA* b = vmx_cuda_create_ex(w, h, VMXCUDA_PROFILE_HQ, VMXCUDA_COLORSPACE_BT709, planes);
+    snprintf(label, sizeof label, "native planes %d-bit x%d: create",
+             bytesPerSample * 8, planes);
+    CHECK(a && b, label);
+    if (!a || !b) { vmx_cuda_destroy(a); vmx_cuda_destroy(b); return; }
+
+    for (int p = 0; p < planes; p++) {
+        uint16_t* dst = vmx_cuda_plane_ptr(a, p);
+        const int dstStride = vmx_cuda_plane_stride(a, p);
+        const int pw = (p == 1 || p == 2) ? cw : w;
+        for (int y = 0; y < h; y++) {
+            const uint8_t* row = in[p] + (size_t)y * stride[p];
+            uint16_t* d = dst + (size_t)y * dstStride;
+            for (int x = 0; x < pw; x++)
+                d[x] = (bytesPerSample == 1) ? row[x] : ((const uint16_t*)row)[x];
+        }
+    }
+    snprintf(label, sizeof label, "native planes %d-bit x%d: reference encode",
+             bytesPerSample * 8, planes);
+    CHECK(vmx_cuda_encode_planar(a, 0) == VMXCUDA_OK, label);
+    snprintf(label, sizeof label, "native planes %d-bit x%d: encode", bytesPerSample * 8, planes);
+    CHECK(vmx_cuda_encode_from_planes(b, bytesPerSample, in, stride, 0) == VMXCUDA_OK, label);
+
+    std::vector<uint8_t> pktA((size_t)w * h * 4), pktB((size_t)w * h * 4);
+    const int na = vmx_cuda_save(a, pktA.data(), (int)pktA.size());
+    const int nb = vmx_cuda_save(b, pktB.data(), (int)pktB.size());
+    snprintf(label, sizeof label, "native planes %d-bit x%d: same packet",
+             bytesPerSample * 8, planes);
+    CHECK(na > 0 && na == nb && memcmp(pktA.data(), pktB.data(), (size_t)na) == 0, label);
+    vmx_cuda_destroy(a);
+    vmx_cuda_destroy(b);
+    if (na <= 0 || na != nb) return;
+
+    // Reference decode: download the planes and convert by hand.
+    VMXCUDA* c = vmx_cuda_create_ex(w, h, VMXCUDA_PROFILE_HQ, VMXCUDA_COLORSPACE_BT709, planes);
+    VMXCUDA* d = vmx_cuda_create_ex(w, h, VMXCUDA_PROFILE_HQ, VMXCUDA_COLORSPACE_BT709, planes);
+    snprintf(label, sizeof label, "native planes %d-bit x%d: create decoders",
+             bytesPerSample * 8, planes);
+    CHECK(c && d, label);
+    if (!c || !d) { vmx_cuda_destroy(c); vmx_cuda_destroy(d); return; }
+    vmx_cuda_set_high_depth(c, highDepth);
+    vmx_cuda_set_high_depth(d, highDepth);
+
+    snprintf(label, sizeof label, "native planes %d-bit x%d: load", bytesPerSample * 8, planes);
+    CHECK(vmx_cuda_load(c, pktA.data(), na) == VMXCUDA_OK &&
+          vmx_cuda_load(d, pktA.data(), na) == VMXCUDA_OK, label);
+    snprintf(label, sizeof label, "native planes %d-bit x%d: reference download",
+             bytesPerSample * 8, planes);
+    CHECK(vmx_cuda_download_planes(c) == VMXCUDA_OK, label);
+    for (int p = 0; p < planes; p++) {
+        const uint16_t* srcPlane = vmx_cuda_plane_ptr(c, p);
+        const int srcStride = vmx_cuda_plane_stride(c, p);
+        const int pw = (p == 1 || p == 2) ? cw : w;
+        for (int y = 0; y < h; y++) {
+            const uint16_t* s = srcPlane + (size_t)y * srcStride;
+            uint8_t* row = refOut[p].data() + (size_t)y * stride[p];
+            for (int x = 0; x < pw; x++) {
+                int v = s[x];
+                if (clampTo > 0 && v > clampTo) v = clampTo;
+                if (bytesPerSample == 1) row[x] = (uint8_t)v;
+                else ((uint16_t*)row)[x] = (uint16_t)v;
+            }
+        }
+    }
+
+    uint8_t* out[4] = { newOut[0].data(), newOut[1].data(), newOut[2].data(),
+                        planes == 4 ? newOut[3].data() : nullptr };
+    snprintf(label, sizeof label, "native planes %d-bit x%d: decode to planes",
+             bytesPerSample * 8, planes);
+    CHECK(vmx_cuda_decode_to_planes(d, bytesPerSample, out, stride, clampTo) == VMXCUDA_OK,
+          label);
+
+    int diff = 0;
+    for (int p = 0; p < planes; p++) {
+        const int pw = (p == 1 || p == 2) ? cw : w;
+        for (int y = 0; y < h && !diff; y++) {
+            const uint8_t* r = refOut[p].data() + (size_t)y * stride[p];
+            const uint8_t* n = newOut[p].data() + (size_t)y * stride[p];
+            if (memcmp(r, n, (size_t)pw * bytesPerSample) != 0) diff = 1;
+        }
+    }
+    snprintf(label, sizeof label, "native planes %d-bit x%d: same samples",
+             bytesPerSample * 8, planes);
+    CHECK(!diff, label);
+    vmx_cuda_destroy(c);
+    vmx_cuda_destroy(d);
+}
+
+static void test_native_planes_rejects_bad_input()
+{
+    const int w = 64, h = 32;
+    VMXCUDA* i = vmx_cuda_create_ex(w, h, VMXCUDA_PROFILE_HQ, VMXCUDA_COLORSPACE_BT709, 3);
+    CHECK(i, "native planes: create for validation");
+    if (!i) return;
+    std::vector<uint8_t> buf((size_t)w * h, 0);
+    const uint8_t* ok[4] = { buf.data(), buf.data(), buf.data(), nullptr };
+    const int okStride[4] = { w, w / 2, w / 2, 0 };
+    const uint8_t* missing[4] = { buf.data(), nullptr, buf.data(), nullptr };
+    const int narrow[4] = { w / 2, w / 2, w / 2, 0 };
+    CHECK(vmx_cuda_encode_from_planes(i, 3, ok, okStride, 0) == VMXCUDA_ERR_INVALID_PARAMETERS,
+          "native planes: reject sample width");
+    CHECK(vmx_cuda_encode_from_planes(i, 1, missing, okStride, 0) == VMXCUDA_ERR_INVALID_PARAMETERS,
+          "native planes: reject missing plane");
+    CHECK(vmx_cuda_encode_from_planes(i, 1, ok, narrow, 0) == VMXCUDA_ERR_INVALID_PARAMETERS,
+          "native planes: reject short stride");
+    CHECK(vmx_cuda_encode_from_planes(i, 1, nullptr, okStride, 0) == VMXCUDA_ERR_INVALID_PARAMETERS,
+          "native planes: reject null table");
+    vmx_cuda_destroy(i);
+}
+
 int main()
 {
     VMXCUDA* codec = vmx_cuda_create(64, 64, VMXCUDA_PROFILE_DEFAULT, VMXCUDA_COLORSPACE_BT709);
@@ -160,6 +303,10 @@ int main()
     test_roundtrip_quality();
     test_all_sizes();
     test_preview();
+    test_native_planes(1, 3);
+    test_native_planes(1, 4);
+    test_native_planes(2, 3);
+    test_native_planes_rejects_bad_input();
     printf(failures ? "FAILED %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }

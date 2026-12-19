@@ -99,6 +99,9 @@ Err Codec::configure(int width, int height, int profile, int colorSpace, int pla
 void Codec::reset_streams()
 {
     for (auto& s : slices_) { s.dc.clear(); s.ac.clear(); }
+    spans_.clear();
+    payloadCopied_ = true;
+    previewLen_ = 0;
 }
 
 void Codec::compute_tables()
@@ -384,8 +387,13 @@ Err Codec::decode_preview(std::vector<uint8_t>& out, int& outStride, int& outW, 
 
 size_t Codec::preview_length() const
 {
+    if (previewLen_) return previewLen_;
     size_t len = (dcShift_ > 0) ? 5 : 3;
-    for (int i = 0; i < sliceCount_; i++) len += 4 + slices_[i].dc.size();
+    if (payloadCopied_) {
+        for (int i = 0; i < sliceCount_; i++) len += 4 + slices_[i].dc.size();
+    } else {
+        for (int i = 0; i < sliceCount_; i++) len += 4 + spans_[i].dcLen;
+    }
     return len;
 }
 
@@ -430,7 +438,7 @@ size_t Codec::save(uint8_t* dst, size_t cap)
     return len;
 }
 
-Err Codec::load(const uint8_t* data, size_t len)
+Err Codec::load(const uint8_t* data, size_t len, bool copyPayload)
 {
     if (!data || len < 2) return ERR_INVALID_PARAMETERS;
     const uint8_t* b = data;
@@ -456,22 +464,33 @@ Err Codec::load(const uint8_t* data, size_t len)
     dcShift_ = dcshift;
 
     slices_.resize((size_t)sliceCount_);
-    for (int i = 0; i < sliceCount_; i++) {
-        if (b + 4 > end) return ERR_BUFFER_OVERFLOW;
-        uint32_t n; memcpy(&n, b, 4); b += 4;
-        if (b + n > end) return ERR_BUFFER_OVERFLOW;
-        slices_[i].dc.assign(b, b + n);
-        b += n;
+    spans_.assign((size_t)sliceCount_, SliceSpan{0, 0, 0, 0});
+    payloadCopied_ = copyPayload;
+    previewLen_ = 0;
+
+    // The two sections are walked the same way; only the destination differs.
+    // A preview-only frame stops after the DC section, which leaves every
+    // slice's AC span empty.
+    for (int section = 0; section < 2; section++) {
+        const bool ac = section != 0;
+        if (ac && b >= end) break;
+        for (int i = 0; i < sliceCount_; i++) {
+            if (b + 4 > end) return ERR_BUFFER_OVERFLOW;
+            uint32_t n; memcpy(&n, b, 4); b += 4;
+            if (b + n > end) return ERR_BUFFER_OVERFLOW;
+            SliceSpan& sp = spans_[(size_t)i];
+            (ac ? sp.acOff : sp.dcOff) = (uint32_t)(b - data);
+            (ac ? sp.acLen : sp.dcLen) = n;
+            if (copyPayload) {
+                std::vector<uint8_t>& dst = ac ? slices_[i].ac : slices_[i].dc;
+                dst.assign(b, b + n);
+            }
+            b += n;
+        }
     }
-    bool hasAc = (b < end);
-    for (int i = 0; i < sliceCount_; i++) {
-        if (!hasAc) { slices_[i].ac.clear(); continue; }
-        if (b + 4 > end) return ERR_BUFFER_OVERFLOW;
-        uint32_t n; memcpy(&n, b, 4); b += 4;
-        if (b + n > end) return ERR_BUFFER_OVERFLOW;
-        slices_[i].ac.assign(b, b + n);
-        b += n;
-    }
+    if (copyPayload)
+        for (int i = 0; i < sliceCount_; i++)
+            if (!spans_[(size_t)i].acLen) slices_[i].ac.clear();
     return ERR_OK;
 }
 

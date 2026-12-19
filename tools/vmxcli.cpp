@@ -5,6 +5,7 @@
  *   vmxcli encode --width 1920 --height 1080 --fmt bgra --in in.raw --out f.vmx
  *   vmxcli decode --width 1920 --height 1080 --fmt bgra --in f.vmx --out out.raw
  *   vmxcli bench --width 3840 --height 2160 --frames 60
+ *   vmxcli bench --width 1920 --height 1080 --frames 300 --depth 3
  */
 #include "nvvmx.h"
 
@@ -27,6 +28,7 @@ struct Args {
     int frames = 30;
     int backend = VMXCUDA_BACKEND_AUTO;
     int planes = 4;
+    int depth = 0;              // 0: one frame at a time; >0: frames in flight
     std::string in, out, fmt = "bgra";
 };
 
@@ -58,6 +60,7 @@ Args parse(int argc, char** argv)
         else if (strcmp(b, "auto")) { fprintf(stderr, "unknown backend %s\n", b); exit(2); }
     }
     a.planes = atoi(get(argc, argv, "--planes", "4"));
+    a.depth = atoi(get(argc, argv, "--depth", "0"));
     if (const char* v = get(argc, argv, "--in")) a.in = v;
     if (const char* v = get(argc, argv, "--out")) a.out = v;
     if (const char* v = get(argc, argv, "--fmt")) a.fmt = v;
@@ -247,6 +250,12 @@ int main(int argc, char** argv)
     }
 
     if (cmd == "bench") {
+        // Throughput of one frame at a time against frames in flight. Both
+        // measure exactly the same work: quality is pinned (the profile's rate
+        // control would otherwise move it, and with frames in flight it reacts
+        // a queue's length later), and both cycle the same small ring of
+        // source frames, since a frame per frame would need a frame's memory
+        // per frame and the content decides the compressed size.
         VMXCUDA* enc = vmx_cuda_create_ex(a.width, a.height, a.profile, a.colorspace, a.planes);
         VMXCUDA* dec = vmx_cuda_create_ex(a.width, a.height, a.profile, a.colorspace, a.planes);
         if (!enc || !dec) { fprintf(stderr, "create failed\n"); return 1; }
@@ -256,39 +265,103 @@ int main(int argc, char** argv)
         }
         if (a.frames <= 0) { fprintf(stderr, "positive frame count required\n"); return 1; }
         vmx_cuda_set_quality(enc, a.quality);
+        {
+            int lo = 0, hi = 0, minQuality = 0, dcShift = 0;
+            vmx_cuda_get_encoding_parameters(enc, &lo, &hi, &minQuality, &dcShift);
+            vmx_cuda_set_encoding_parameters(enc, 0, 0, minQuality, dcShift);
+        }
+        if (a.depth > 0 && (vmx_cuda_set_queue_depth(enc, a.depth) ||
+                            vmx_cuda_set_queue_depth(dec, a.depth))) {
+            fprintf(stderr, "queue depth %d unavailable\n", a.depth);
+            return 1;
+        }
 
         const size_t planeBytes = (size_t)stride * a.height;
-        size_t buffers = fid == VMXCUDA_FMT_PA16 ? 3 : fid == VMXCUDA_FMT_P216 ? 2 : 1;
-        std::vector<uint8_t> img(planeBytes * buffers), out(planeBytes), bs(planeBytes + 4096);
+        const size_t buffers = fid == VMXCUDA_FMT_PA16 ? 3 : fid == VMXCUDA_FMT_P216 ? 2 : 1;
+        const int ring = a.frames < 8 ? a.frames : 8;
+        std::vector<std::vector<uint8_t>> inputs((size_t)ring);
+        for (int i = 0; i < ring; i++) {
+            inputs[(size_t)i].assign(planeBytes * buffers, 0);
+            fill(inputs[(size_t)i], a.width, a.height, stride, a.pattern, i);
+        }
+        std::vector<uint8_t> out(planeBytes), packet(planeBytes * buffers + 65536);
+        const int outFmt = fid == VMXCUDA_FMT_UYVY ? VMXCUDA_FMT_UYVY : VMXCUDA_FMT_BGRA;
         double encMs = 0, decMs = 0;
         size_t total = 0;
-        for (int i = 0; i < a.frames; i++) {
-            fill(img, a.width, a.height, stride, a.pattern, i);
+
+        if (a.depth > 0) {
+            // Encode and decode run as separate pipelines so each figure is
+            // its own. The packets come from a warm-up pass, outside the clock.
+            std::vector<std::vector<uint8_t>> packets((size_t)ring);
+            for (int i = 0; i < ring; i++) {
+                int n = 0;
+                if (vmx_cuda_encode_submit_packed(enc, fid, inputs[(size_t)i].data(), stride, 0) ||
+                    vmx_cuda_encode_retrieve(enc, packet.data(), (int)packet.size(), &n) || !n) {
+                    fprintf(stderr, "encode failed\n");
+                    return 1;
+                }
+                packets[(size_t)i].assign(packet.begin(), packet.begin() + n);
+            }
+            for (int i = 0; i < a.frames; i++) total += packets[(size_t)(i % ring)].size();
+
             auto t0 = std::chrono::steady_clock::now();
-            std::vector<uint8_t> tmp;
-            int n = 0;
-            if (fid == VMXCUDA_FMT_UYVY) {
-                if (vmx_cuda_encode_uyvy(enc, img.data(), stride, 0)) return 1;
-                n = vmx_cuda_save(enc, bs.data(), (int)bs.size());
-            } else {
-                int e = encodeOne(enc, img, stride, a.width, a.height, fid, tmp);
-                n = e ? 0 : (int)tmp.size();
-                bs = tmp;
+            for (int submitted = 0, done = 0; done < a.frames; ) {
+                if (submitted < a.frames && vmx_cuda_encode_in_flight(enc) < a.depth) {
+                    if (vmx_cuda_encode_submit_packed(enc, fid,
+                            inputs[(size_t)(submitted % ring)].data(), stride, 0)) return 1;
+                    submitted++;
+                    continue;
+                }
+                int n = 0;
+                if (vmx_cuda_encode_retrieve(enc, packet.data(), (int)packet.size(), &n)) return 1;
+                done++;
             }
             auto t1 = std::chrono::steady_clock::now();
-            if (!n) { fprintf(stderr, "encode failed\n"); return 1; }
-            if (vmx_cuda_load(dec, bs.data(), n)) return 1;
-            int status = fid == VMXCUDA_FMT_UYVY ? vmx_cuda_decode_uyvy(dec, out.data(), stride)
-                                                 : vmx_cuda_decode_bgra(dec, out.data(), stride);
-            if (status) return 1;
+            for (int submitted = 0, done = 0; done < a.frames; ) {
+                if (submitted < a.frames && vmx_cuda_decode_in_flight(dec) < a.depth) {
+                    const std::vector<uint8_t>& pk = packets[(size_t)(submitted % ring)];
+                    if (vmx_cuda_decode_submit_packed(dec, pk.data(), (int)pk.size(), outFmt,
+                                                      out.data(), stride)) return 1;
+                    submitted++;
+                    continue;
+                }
+                if (vmx_cuda_decode_retrieve(dec)) return 1;
+                done++;
+            }
             auto t2 = std::chrono::steady_clock::now();
-            total += (size_t)n;
-            encMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            decMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            encMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            decMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        } else {
+            for (int i = 0; i < a.frames; i++) {
+                const std::vector<uint8_t>& img = inputs[(size_t)(i % ring)];
+                auto t0 = std::chrono::steady_clock::now();
+                int n = 0;
+                if (fid == VMXCUDA_FMT_UYVY) {
+                    if (vmx_cuda_encode_uyvy(enc, img.data(), stride, 0)) return 1;
+                    n = vmx_cuda_save(enc, packet.data(), (int)packet.size());
+                } else {
+                    std::vector<uint8_t> tmp;
+                    int e = encodeOne(enc, img, stride, a.width, a.height, fid, tmp);
+                    n = e ? 0 : (int)tmp.size();
+                    if (n) memcpy(packet.data(), tmp.data(), (size_t)n);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                if (!n) { fprintf(stderr, "encode failed\n"); return 1; }
+                if (vmx_cuda_load(dec, packet.data(), n)) return 1;
+                int status = outFmt == VMXCUDA_FMT_UYVY
+                                 ? vmx_cuda_decode_uyvy(dec, out.data(), stride)
+                                 : vmx_cuda_decode_bgra(dec, out.data(), stride);
+                if (status) return 1;
+                auto t2 = std::chrono::steady_clock::now();
+                total += (size_t)n;
+                encMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                decMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            }
         }
-        printf("{\"backend\":\"%s\",\"frames\":%d,\"enc_ms\":%.3f,\"dec_ms\":%.3f,"
-               "\"enc_fps\":%.2f,\"dec_fps\":%.2f,\"mbps\":%.2f,\"bytes\":%zu}\n",
-               vmx_cuda_backend_name(vmx_cuda_get_backend(enc)), a.frames,
+        printf("{\"backend\":\"%s\",\"depth\":%d,\"ring\":%d,\"frames\":%d,\"enc_ms\":%.3f,"
+               "\"dec_ms\":%.3f,\"enc_fps\":%.2f,\"dec_fps\":%.2f,\"mbps\":%.2f,\"bytes\":%zu}\n",
+               vmx_cuda_backend_name(vmx_cuda_get_backend(enc)),
+               a.depth > 0 ? a.depth : 1, ring, a.frames,
                encMs / a.frames, decMs / a.frames,
                1000.0 * a.frames / encMs, 1000.0 * a.frames / decMs,
                (total * 8.0 / 1e6) / (encMs / 1000.0), total);

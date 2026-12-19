@@ -9,9 +9,12 @@
  * means libvmx compatible output.
  */
 #include "nvvmx.h"
+#if defined(VMXCUDA_TESTS_CUDA) || defined(VMXCUDA_BENCH_LIBVMX)
+#define VMXCUDA_TESTS_DEVICE 1
+#include <cuda_runtime_api.h>
+#endif
 #ifdef VMXCUDA_BENCH_LIBVMX
 #include "vmxcodec.h"
-#include <cuda_runtime_api.h>
 #endif
 
 #include <memory>
@@ -150,6 +153,27 @@ void toFormat(const std::vector<uint8_t>& bgra, int w, int h, const std::string&
     }
     out = bgra;
     stride = w * 4;
+}
+
+// Stop the profile's rate control from moving quality between frames, so two
+// paths over the same frames are comparable byte for byte.
+void fixQuality(VMXCUDA* inst)
+{
+    int lo = 0, hi = 0, minQuality = 0, dcShift = 0;
+    vmx_cuda_get_encoding_parameters(inst, &lo, &hi, &minQuality, &dcShift);
+    vmx_cuda_set_encoding_parameters(inst, 0, 0, minQuality, dcShift);
+}
+
+int formatId(const std::string& fmt)
+{
+    if (fmt == "bgra") return VMXCUDA_FMT_BGRA;
+    if (fmt == "bgrx") return VMXCUDA_FMT_BGRX;
+    if (fmt == "uyvy") return VMXCUDA_FMT_UYVY;
+    if (fmt == "uyva") return VMXCUDA_FMT_UYVA;
+    if (fmt == "yuy2") return VMXCUDA_FMT_YUY2;
+    if (fmt == "p216") return VMXCUDA_FMT_P216;
+    if (fmt == "pa16") return VMXCUDA_FMT_PA16;
+    return -1;
 }
 
 int encodeWith(VMXCUDA* inst, int backend, const std::string& fmt, const std::vector<uint8_t>& data,
@@ -515,12 +539,762 @@ int main(int argc, char** argv)
                            n * sizeof(uint16_t)))
                     samePlanes = false;
             }
-            printf("  %4dx%-4d planar: bytes %s, decoded planes %s\n", w, h,
-                   sameBytes ? "identical" : "DIFFERS", samePlanes ? "identical" : "DIFFERS");
-            if (!sameBytes || !samePlanes) failures++;
+            // The same decode written into the caller's own buffers, at their
+            // sample width, on the host and in CUDA memory. Both must agree.
+            const char* deviceOut = "untested";
+            for (int bytes = 1; bytes <= 2; bytes++) {
+                const int planeStride[4] = { w * bytes, w / 2 * bytes, w / 2 * bytes,
+                                             w * bytes };
+                size_t need = 0;
+                for (int p = 0; p < 4; p++) need += (size_t)planeStride[p] * h;
+                std::vector<uint8_t> host(need, 0), back(need, 0);
+                uint8_t* hp[4] = { nullptr, nullptr, nullptr, nullptr };
+                size_t off = 0;
+                for (int p = 0; p < 4; p++) {
+                    hp[p] = host.data() + off;
+                    off += (size_t)planeStride[p] * h;
+                }
+                if (vmx_cuda_decode_to_planes(d2, bytes, hp, planeStride, 0)) {
+                    deviceOut = "FAILED";
+                    break;
+                }
+#ifdef VMXCUDA_TESTS_DEVICE
+                uint8_t* dev = nullptr;
+                if (cudaMalloc((void**)&dev, need) != cudaSuccess) { deviceOut = "FAILED"; break; }
+                uint8_t* dp[4] = { nullptr, nullptr, nullptr, nullptr };
+                off = 0;
+                for (int p = 0; p < 4; p++) {
+                    dp[p] = dev + off;
+                    off += (size_t)planeStride[p] * h;
+                }
+                const int st = vmx_cuda_decode_planes_to_device(d2, bytes, dp, planeStride, 0);
+                if (!st &&
+                    cudaMemcpy(back.data(), dev, need, cudaMemcpyDeviceToHost) == cudaSuccess)
+                    deviceOut = memcmp(host.data(), back.data(), need) ? "DIFFERS"
+                                                                      : "identical";
+                else
+                    deviceOut = "FAILED";
+                cudaFree(dev);
+                if (deviceOut[0] != 'i') break;
+#endif
+            }
+            printf("  %4dx%-4d planar: bytes %s, decoded planes %s, device output %s\n", w, h,
+                   sameBytes ? "identical" : "DIFFERS", samePlanes ? "identical" : "DIFFERS",
+                   deviceOut);
+            if (!sameBytes || !samePlanes || deviceOut[0] == 'D' || deviceOut[0] == 'F')
+                failures++;
             vmx_cuda_destroy(d1); vmx_cuda_destroy(d2);
             vmx_cuda_destroy(ref); vmx_cuda_destroy(gpu);
         }
+    }
+
+    if ((cmd == "pipeline" || cmd == "all") && devices) {
+        // Frames in flight must produce exactly what one frame at a time
+        // produces, in submission order, at every queue depth. The input
+        // changes every frame, so a slot handed out twice or collected out of
+        // order shows up as a packet mismatch rather than as nothing at all.
+        //
+        // Rate control is switched off for the comparison. It reacts to a
+        // frame's size when that frame is retrieved, so with frames in flight
+        // it deliberately lags by the depth of the queue and the two paths
+        // would be choosing different quality for the same frame.
+        printf("== frames in flight ==\n");
+        struct Case { int width, height; const char* fmt; int planes; };
+        const Case cases[] = {
+            { 320, 240, "bgra", 4 },
+            { 1920, 1080, "uyvy", 3 },
+            { 1920, 1080, "bgra", 4 },
+            { 1920, 1080, "p216", 3 },
+            { 1920, 1080, "uyva", 4 },
+            { 3840, 2160, "uyvy", 3 },
+        };
+        const int kFrames = 7;
+        for (const Case& cs : cases) {
+            const int w = cs.width, h = cs.height;
+            const int fmtId = formatId(cs.fmt);
+            const int outFmt = cs.planes == 4 ? VMXCUDA_FMT_BGRA : VMXCUDA_FMT_BGRX;
+            const size_t outStride = (size_t)w * 4;
+
+            // One input per frame, and the reference packets and images the
+            // synchronous path produces for them.
+            std::vector<std::vector<uint8_t>> input(kFrames), refPacket(kFrames),
+                refImage(kFrames), refPlanes(kFrames), planarIn(kFrames),
+                refPlanarPacket(kFrames);
+            std::vector<int> refBytes(kFrames, 0), refPlanarBytes(kFrames, 0);
+            int stride = 0;
+            const int planeStride[4] = { w, w / 2, w / 2, cs.planes == 4 ? w : 0 };
+            size_t planeBytes = 0;
+            for (int p = 0; p < cs.planes; p++) planeBytes += (size_t)planeStride[p] * h;
+
+            VMXCUDA* enc = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, cs.planes);
+            VMXCUDA* dec = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, cs.planes);
+            if (!enc || !dec) { printf("create failed\n"); return 1; }
+            vmx_cuda_set_backend(enc, VMXCUDA_BACKEND_CUDA);
+            vmx_cuda_set_backend(dec, VMXCUDA_BACKEND_CUDA);
+            vmx_cuda_set_quality(enc, 80);
+            fixQuality(enc);
+
+            for (int i = 0; i < kFrames; i++) {
+                std::vector<uint8_t> bgra;
+                fillBGRA(bgra, w, h, i * 7 + 1);
+                toFormat(bgra, w, h, cs.fmt, input[i], stride);
+                if (encodeWith(enc, VMXCUDA_BACKEND_CUDA, cs.fmt, input[i], stride, w, h))
+                    return 1;
+                refPacket[i].assign((size_t)w * h * 4 + 65536, 0);
+                refBytes[i] = vmx_cuda_save(enc, refPacket[i].data(), (int)refPacket[i].size());
+                if (refBytes[i] <= 0) return 1;
+                refImage[i].assign(outStride * h, 0);
+                if (vmx_cuda_load(dec, refPacket[i].data(), refBytes[i]) ||
+                    vmx_cuda_decode_bgra(dec, refImage[i].data(), (int)outStride))
+                    return 1;
+                refPlanes[i].assign(planeBytes, 0);
+                uint8_t* pd[4] = { refPlanes[i].data(), nullptr, nullptr, nullptr };
+                size_t off = (size_t)planeStride[0] * h;
+                pd[1] = refPlanes[i].data() + off; off += (size_t)planeStride[1] * h;
+                pd[2] = refPlanes[i].data() + off; off += (size_t)planeStride[2] * h;
+                pd[3] = cs.planes == 4 ? refPlanes[i].data() + off : nullptr;
+                if (vmx_cuda_decode_to_planes(dec, 1, pd, planeStride, 0)) return 1;
+
+                // The planar input path, which is what the FFmpeg wrapper
+                // feeds for yuv422p and its siblings.
+                planarIn[i].assign(planeBytes, 0);
+                size_t at = 0;
+                for (int pl = 0; pl < cs.planes; pl++) {
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < planeStride[pl]; x++)
+                            planarIn[i][at + (size_t)y * planeStride[pl] + x] =
+                                (uint8_t)(x * 3 + y * 5 + pl * 40 + i * 11);
+                    at += (size_t)planeStride[pl] * h;
+                }
+                const uint8_t* sp[4] = { nullptr, nullptr, nullptr, nullptr };
+                at = 0;
+                for (int pl = 0; pl < cs.planes; pl++) {
+                    sp[pl] = planarIn[i].data() + at;
+                    at += (size_t)planeStride[pl] * h;
+                }
+                if (vmx_cuda_encode_from_planes(enc, 1, sp, planeStride, 0)) return 1;
+                refPlanarPacket[i].assign((size_t)w * h * 4 + 65536, 0);
+                refPlanarBytes[i] = vmx_cuda_save(enc, refPlanarPacket[i].data(),
+                                                  (int)refPlanarPacket[i].size());
+                if (refPlanarBytes[i] <= 0) return 1;
+            }
+
+            // The same inputs in CUDA memory, for the device-input encode:
+            // it must produce exactly the packets the host input produced.
+            std::vector<uint8_t*> devInput(kFrames, nullptr), devPlanar(kFrames, nullptr),
+                devOut(kFrames, nullptr), devImage(kFrames, nullptr);
+            bool ok = true;
+#ifdef VMXCUDA_TESTS_DEVICE
+            for (int i = 0; i < kFrames && ok; i++) {
+                // One destination per frame in flight: the decode writes these
+                // on the slot's own stream, so a shared one would be raced for.
+                if (cudaMalloc((void**)&devOut[i], planeBytes) != cudaSuccess ||
+                    cudaMalloc((void**)&devImage[i], outStride * h) != cudaSuccess)
+                    ok = false;
+                if (cudaMalloc((void**)&devInput[i], input[i].size()) != cudaSuccess ||
+                    cudaMemcpy(devInput[i], input[i].data(), input[i].size(),
+                               cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMalloc((void**)&devPlanar[i], planarIn[i].size()) != cudaSuccess ||
+                    cudaMemcpy(devPlanar[i], planarIn[i].data(), planarIn[i].size(),
+                               cudaMemcpyHostToDevice) != cudaSuccess) {
+                    printf("  device upload failed\n");
+                    ok = false;
+                }
+            }
+#endif
+            for (int depth = 1; depth <= 4 && ok; depth++) {
+                VMXCUDA* pe = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, cs.planes);
+                VMXCUDA* pd = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, cs.planes);
+                if (!pe || !pd) { printf("create failed\n"); return 1; }
+                vmx_cuda_set_backend(pe, VMXCUDA_BACKEND_CUDA);
+                vmx_cuda_set_backend(pd, VMXCUDA_BACKEND_CUDA);
+                vmx_cuda_set_quality(pe, 80);
+                fixQuality(pe);
+                if (vmx_cuda_set_queue_depth(pe, depth) ||
+                    vmx_cuda_set_queue_depth(pd, depth) ||
+                    vmx_cuda_queue_depth(pe) != depth) {
+                    printf("  depth %d not accepted\n", depth);
+                    ok = false;
+                }
+
+                // Encode: keep the queue full, then drain it.
+                std::vector<uint8_t> got((size_t)w * h * 4 + 65536);
+                std::vector<uint8_t> image(outStride * h), planes(planeBytes);
+                int submitted = 0, collected = 0;
+                while (ok && collected < kFrames) {
+                    if (submitted < kFrames && vmx_cuda_encode_in_flight(pe) < depth) {
+                        if (vmx_cuda_encode_submit_packed(pe, fmtId, input[submitted].data(),
+                                                          stride, 0)) { ok = false; break; }
+                        submitted++;
+                        continue;
+                    }
+                    int n = 0;
+                    if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n)) {
+                        ok = false;
+                        break;
+                    }
+                    if (n != refBytes[collected] ||
+                        memcmp(got.data(), refPacket[collected].data(), n)) {
+                        printf("  depth %d frame %d: packet differs (%d vs %d bytes)\n",
+                               depth, collected, n, refBytes[collected]);
+                        ok = false;
+                        break;
+                    }
+                    collected++;
+                }
+
+                // The same again with planar input.
+                submitted = collected = 0;
+                while (ok && collected < kFrames) {
+                    if (submitted < kFrames && vmx_cuda_encode_in_flight(pe) < depth) {
+                        const uint8_t* sp[4] = { nullptr, nullptr, nullptr, nullptr };
+                        size_t at = 0;
+                        for (int pl = 0; pl < cs.planes; pl++) {
+                            sp[pl] = planarIn[submitted].data() + at;
+                            at += (size_t)planeStride[pl] * h;
+                        }
+                        if (vmx_cuda_encode_submit_planes(pe, 1, sp, planeStride, 0)) {
+                            ok = false;
+                            break;
+                        }
+                        submitted++;
+                        continue;
+                    }
+                    int n = 0;
+                    if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n)) {
+                        ok = false;
+                        break;
+                    }
+                    if (n != refPlanarBytes[collected] ||
+                        memcmp(got.data(), refPlanarPacket[collected].data(), n)) {
+                        printf("  depth %d frame %d: planar packet differs (%d vs %d bytes)\n",
+                               depth, collected, n, refPlanarBytes[collected]);
+                        ok = false;
+                        break;
+                    }
+                    collected++;
+                }
+
+                // The same two again, reading the frame where it already
+                // sits in CUDA memory instead of uploading it.
+                for (int pass = 0; devInput[0] && pass < 2 && ok; pass++) {
+                    submitted = collected = 0;
+                    while (ok && collected < kFrames) {
+                        if (submitted < kFrames && vmx_cuda_encode_in_flight(pe) < depth) {
+                            const uint8_t* dp[4] = { nullptr, nullptr, nullptr, nullptr };
+                            int ds[4] = { 0, 0, 0, 0 };
+                            int st;
+                            if (pass == 0) {
+                                dp[0] = devInput[submitted];
+                                ds[0] = stride;
+                                st = vmx_cuda_encode_submit_device(pe, fmtId, dp, ds, 0,
+                                                                   nullptr);
+                            } else {
+                                size_t at = 0;
+                                for (int pl = 0; pl < cs.planes; pl++) {
+                                    dp[pl] = devPlanar[submitted] + at;
+                                    ds[pl] = planeStride[pl];
+                                    at += (size_t)planeStride[pl] * h;
+                                }
+                                st = vmx_cuda_encode_submit_device_planes(pe, 1, dp, ds, 0,
+                                                                          nullptr);
+                            }
+                            if (st) { ok = false; break; }
+                            submitted++;
+                            continue;
+                        }
+                        int n = 0;
+                        if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n)) {
+                            ok = false;
+                            break;
+                        }
+                        const int wantBytes = pass == 0 ? refBytes[collected]
+                                                        : refPlanarBytes[collected];
+                        const std::vector<uint8_t>& want = pass == 0
+                                ? refPacket[collected] : refPlanarPacket[collected];
+                        if (n != wantBytes || memcmp(got.data(), want.data(), n)) {
+                            printf("  depth %d frame %d: device %s packet differs "
+                                   "(%d vs %d bytes)\n", depth, collected,
+                                   pass == 0 ? "packed" : "planar", n, wantBytes);
+                            ok = false;
+                            break;
+                        }
+                        collected++;
+                    }
+                }
+
+                // Decode the packed output, then the planar one, then each of
+                // them again straight into CUDA memory.
+                for (int pass = 0; pass < 4 && ok; pass++) {
+                    if (pass >= 2 && !devOut[0]) break;
+                    submitted = collected = 0;
+                    while (ok && collected < kFrames) {
+                        if (submitted < kFrames && vmx_cuda_decode_in_flight(pd) < depth) {
+                            int st = 0;
+                            if (pass == 0) {
+                                st = vmx_cuda_decode_submit_packed(
+                                    pd, refPacket[submitted].data(), refBytes[submitted],
+                                    outFmt, image.data(), (int)outStride);
+                            } else if (pass == 3) {
+                                st = vmx_cuda_decode_submit_to_device(
+                                    pd, refPacket[submitted].data(), refBytes[submitted],
+                                    outFmt, devImage[submitted], (int)outStride);
+                            } else {
+                                uint8_t* base = pass == 1 ? planes.data() : devOut[submitted];
+                                uint8_t* dp[4] = { base, nullptr, nullptr, nullptr };
+                                size_t off = (size_t)planeStride[0] * h;
+                                dp[1] = base + off; off += (size_t)planeStride[1] * h;
+                                dp[2] = base + off; off += (size_t)planeStride[2] * h;
+                                dp[3] = cs.planes == 4 ? base + off : nullptr;
+                                st = pass == 1
+                                         ? vmx_cuda_decode_submit_to_planes(
+                                               pd, refPacket[submitted].data(),
+                                               refBytes[submitted], 1, dp, planeStride, 0)
+                                         : vmx_cuda_decode_submit_planes_to_device(
+                                               pd, refPacket[submitted].data(),
+                                               refBytes[submitted], 1, dp, planeStride, 0);
+                            }
+                            if (st) { ok = false; break; }
+                            submitted++;
+                            continue;
+                        }
+                        if (vmx_cuda_decode_retrieve(pd)) { ok = false; break; }
+                        if (pass >= 2) {
+                            // Each frame has its own device destination, so
+                            // every one of them is compared.
+#ifdef VMXCUDA_TESTS_DEVICE
+                            const size_t n = pass == 2 ? planeBytes : outStride * h;
+                            const uint8_t* src = pass == 2 ? devOut[collected]
+                                                           : devImage[collected];
+                            const std::vector<uint8_t>& want =
+                                pass == 2 ? refPlanes[collected] : refImage[collected];
+                            std::vector<uint8_t> back(n, 0);
+                            if (cudaMemcpy(back.data(), src, n, cudaMemcpyDeviceToHost) !=
+                                    cudaSuccess ||
+                                memcmp(back.data(), want.data(), n)) {
+                                printf("  depth %d frame %d: device %s output differs\n",
+                                       depth, collected, pass == 2 ? "planar" : "packed");
+                                ok = false;
+                            }
+#endif
+                            collected++;
+                            continue;
+                        }
+                        // Only the last frame out of the queue is still in the
+                        // destination, so that is the one compared; every
+                        // frame gets its turn as the last one across depths.
+                        collected++;
+                        if (collected == kFrames) {
+                            const std::vector<uint8_t>& want =
+                                pass == 0 ? refImage[kFrames - 1] : refPlanes[kFrames - 1];
+                            const std::vector<uint8_t>& have = pass == 0 ? image : planes;
+                            if (memcmp(have.data(), want.data(), want.size())) {
+                                printf("  depth %d %s output differs\n", depth,
+                                       pass == 0 ? "packed" : "planar");
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+
+                // The queue's own contract.
+                if (ok) {
+                    int n = 0;
+                    if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n) !=
+                        VMXCUDA_ERR_QUEUE_EMPTY) {
+                        printf("  depth %d: retrieve on an empty queue was not rejected\n", depth);
+                        ok = false;
+                    }
+                    for (int i = 0; ok && i < depth; i++)
+                        if (vmx_cuda_encode_submit_packed(pe, fmtId, input[0].data(), stride, 0))
+                            ok = false;
+                    if (ok && vmx_cuda_encode_submit_packed(pe, fmtId, input[0].data(), stride,
+                                                            0) != VMXCUDA_ERR_QUEUE_FULL) {
+                        printf("  depth %d: submit past the depth was not rejected\n", depth);
+                        ok = false;
+                    }
+                    if (ok && vmx_cuda_save(pe, got.data(), (int)got.size()) != 0 &&
+                        vmx_cuda_encode_uyvy(pe, input[0].data(), stride, 0) !=
+                            VMXCUDA_ERR_QUEUE_FULL) {
+                        printf("  depth %d: a synchronous call during flight was allowed\n",
+                               depth);
+                        ok = false;
+                    }
+                    while (vmx_cuda_encode_in_flight(pe))
+                        if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n))
+                            break;
+                }
+                vmx_cuda_destroy(pe);
+                vmx_cuda_destroy(pd);
+            }
+#ifdef VMXCUDA_TESTS_DEVICE
+            for (int i = 0; i < kFrames; i++) {
+                cudaFree(devInput[i]);
+                cudaFree(devPlanar[i]);
+                cudaFree(devOut[i]);
+                cudaFree(devImage[i]);
+            }
+#endif
+            printf("  %4dx%-4d %-5s: %s (host%s input and output)\n", w, h, cs.fmt,
+                   ok ? "identical" : "DIFFERS", devInput[0] ? " and device" : "");
+            if (!ok) failures++;
+            vmx_cuda_destroy(enc);
+            vmx_cuda_destroy(dec);
+        }
+
+        // 4:2:0 input. The synchronous entry points are the reference; the
+        // queue takes the same image either from the host or from CUDA memory,
+        // with one pointer for planes that follow one another.
+        for (int which = 0; which < 2; which++) {
+            const int w = 1920, h = 1080;
+            const int fmtId = which == 0 ? VMXCUDA_FMT_NV12 : VMXCUDA_FMT_YV12;
+            const char* name = which == 0 ? "nv12" : "yv12";
+            const size_t yBytes = (size_t)w * h, cBytes = yBytes / 4;
+            const size_t total = yBytes + 2 * cBytes;
+            const int kF = 5;
+            std::vector<std::vector<uint8_t>> in(kF), refPacket(kF);
+            std::vector<int> refBytes(kF, 0);
+            VMXCUDA* enc = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, 3);
+            if (!enc) { printf("create failed\n"); return 1; }
+            vmx_cuda_set_backend(enc, VMXCUDA_BACKEND_CUDA);
+            vmx_cuda_set_quality(enc, 80);
+            fixQuality(enc);
+            bool ok = true;
+            for (int i = 0; i < kF; i++) {
+                in[i].assign(total, 0);
+                for (size_t at = 0; at < total; at++)
+                    in[i][at] = (uint8_t)(at * 7 + at / w * 3 + i * 29);
+                const uint8_t* y = in[i].data();
+                const uint8_t* u = y + yBytes;
+                const uint8_t* v = u + cBytes;
+                const int st = which == 0 ? vmx_cuda_encode_nv12(enc, y, w, u, w, 0)
+                                          : vmx_cuda_encode_yv12(enc, y, w, u, w / 2, v,
+                                                                 w / 2, 0);
+                if (st != VMXCUDA_OK) { printf("  %s: reference encode failed\n", name); return 1; }
+                refPacket[i].assign((size_t)w * h * 4 + 65536, 0);
+                refBytes[i] = vmx_cuda_save(enc, refPacket[i].data(), (int)refPacket[i].size());
+                if (refBytes[i] <= 0) return 1;
+            }
+            // One buffer per frame: with frames in flight the device is still
+            // reading the one submitted before, so a single buffer refilled
+            // per submit would be overwritten under it.
+            std::vector<uint8_t*> dev(kF, nullptr);
+#ifdef VMXCUDA_TESTS_DEVICE
+            for (int i = 0; i < kF; i++) {
+                if (cudaMalloc((void**)&dev[i], total) != cudaSuccess ||
+                    cudaMemcpy(dev[i], in[i].data(), total, cudaMemcpyHostToDevice) !=
+                        cudaSuccess) {
+                    dev[i] = nullptr;
+                    break;
+                }
+            }
+#endif
+            for (int depth = 1; depth <= 3 && ok; depth++) {
+                VMXCUDA* pe = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, 3);
+                if (!pe) { printf("create failed\n"); return 1; }
+                vmx_cuda_set_backend(pe, VMXCUDA_BACKEND_CUDA);
+                vmx_cuda_set_quality(pe, 80);
+                fixQuality(pe);
+                if (vmx_cuda_set_queue_depth(pe, depth)) { ok = false; }
+                std::vector<uint8_t> got((size_t)w * h * 4 + 65536);
+                for (int pass = 0; pass < 2 && ok; pass++) {
+                    if (pass == 1 && !dev[kF - 1]) break;
+                    int submitted = 0, collected = 0;
+                    while (ok && collected < kF) {
+                        if (submitted < kF && vmx_cuda_encode_in_flight(pe) < depth) {
+                            int st;
+                            if (pass == 0) {
+                                st = vmx_cuda_encode_submit_packed(pe, fmtId,
+                                                                   in[submitted].data(), w, 0);
+                            } else {
+                                const uint8_t* dp[4] = { dev[submitted], nullptr, nullptr,
+                                                         nullptr };
+                                const int ds[4] = { w, 0, 0, 0 };
+                                st = vmx_cuda_encode_submit_device(pe, fmtId, dp, ds, 0,
+                                                                   nullptr);
+                            }
+                            if (st) {
+                                printf("  %s: submit failed (%d)\n", name, st);
+                                ok = false;
+                                break;
+                            }
+                            submitted++;
+                            continue;
+                        }
+                        int n = 0;
+                        if (vmx_cuda_encode_retrieve(pe, got.data(), (int)got.size(), &n)) {
+                            ok = false;
+                            break;
+                        }
+                        if (n != refBytes[collected] ||
+                            memcmp(got.data(), refPacket[collected].data(), n)) {
+                            printf("  %s depth %d frame %d: %s packet differs "
+                                   "(%d vs %d bytes)\n", name, depth, collected,
+                                   pass == 0 ? "host" : "device", n, refBytes[collected]);
+                            ok = false;
+                            break;
+                        }
+                        collected++;
+                    }
+                }
+                vmx_cuda_destroy(pe);
+            }
+            const bool hadDevice = dev[kF - 1] != nullptr;
+#ifdef VMXCUDA_TESTS_DEVICE
+            for (int i = 0; i < kF; i++) cudaFree(dev[i]);
+#endif
+            printf("  %4dx%-4d %-5s: %s (host%s input)\n", w, h, name,
+                   ok ? "identical" : "DIFFERS", hadDevice ? " and device" : "");
+            if (!ok) failures++;
+            vmx_cuda_destroy(enc);
+        }
+    }
+
+#ifdef VMXCUDA_TESTS_DEVICE
+    if (cmd == "device" && devices) {
+        using Clock = std::chrono::steady_clock;
+        // What the encode costs when the frame is already in CUDA memory,
+        // against the same encode given the same frame on the host. Both run
+        // the same kernels on the same bytes at the same quality: the only
+        // difference is the upload.
+        printf("== encode from device memory ==\n");
+        struct DCase { int w, h; const char* name; int packed; int planes; int bytes; };
+        const DCase cases[] = {
+            { 1920, 1080, "uyvy",   VMXCUDA_FMT_UYVY, 3, 0 },
+            { 1920, 1080, "bgra",   VMXCUDA_FMT_BGRA, 4, 0 },
+            { 1920, 1080, "422p",  -1,                3, 1 },
+            { 1920, 1080, "422pa", -1,                4, 1 },
+            { 1920, 1080, "422p10",-1,                3, 2 },
+            { 3840, 2160, "uyvy",   VMXCUDA_FMT_UYVY, 3, 0 },
+            { 3840, 2160, "bgra",   VMXCUDA_FMT_BGRA, 4, 0 },
+            { 3840, 2160, "422p",  -1,                3, 1 },
+            { 3840, 2160, "422pa", -1,                4, 1 },
+            { 3840, 2160, "422p10",-1,                3, 2 },
+        };
+        const int depth = 3, kRing = 8;
+        for (const DCase& cs : cases) {
+            const int w = cs.w, h = cs.h;
+            const int frames = w > 2000 ? 120 : 300;
+            const int planeStride[4] = { w * cs.bytes, w / 2 * cs.bytes, w / 2 * cs.bytes,
+                                         cs.planes == 4 ? w * cs.bytes : 0 };
+            size_t bytes = 0;
+            if (cs.packed >= 0) {
+                bytes = (size_t)w * h * (cs.packed == VMXCUDA_FMT_BGRA ? 4 : 2);
+                if (cs.planes == 4 && cs.packed == VMXCUDA_FMT_UYVY) bytes += (size_t)w * h;
+            } else {
+                for (int p = 0; p < cs.planes; p++) bytes += (size_t)planeStride[p] * h;
+            }
+
+            std::vector<std::vector<uint8_t>> in(kRing);
+            std::vector<uint8_t*> dev(kRing, nullptr);
+            bool ok = true;
+            for (int i = 0; i < kRing; i++) {
+                in[i].assign(bytes, 0);
+                if (cs.packed >= 0) {
+                    std::vector<uint8_t> bgra;
+                    int stride = 0;
+                    std::vector<uint8_t> conv;
+                    fillBGRA(bgra, w, h, i * 7 + 1);
+                    toFormat(bgra, w, h, cs.packed == VMXCUDA_FMT_BGRA ? "bgra" : "uyvy",
+                             conv, stride);
+                    memcpy(in[i].data(), conv.data(), std::min(bytes, conv.size()));
+                } else {
+                    for (size_t at = 0; at < bytes; at++)
+                        in[i][at] = (uint8_t)(at * 3 + at / w * 5 + i * 11);
+                }
+                if (cudaMalloc((void**)&dev[i], bytes) != cudaSuccess ||
+                    cudaMemcpy(dev[i], in[i].data(), bytes, cudaMemcpyHostToDevice) !=
+                        cudaSuccess) {
+                    ok = false;
+                }
+            }
+            if (!ok) { printf("  %4dx%-4d %-6s: device upload failed\n", w, h, cs.name); continue; }
+
+            double fps[2] = { 0, 0 };
+            long long total[2] = { 0, 0 };
+            for (int pass = 0; pass < 2 && ok; pass++) {
+                VMXCUDA* enc = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709,
+                                                  cs.planes);
+                if (!enc) { printf("create failed\n"); return 1; }
+                vmx_cuda_set_backend(enc, VMXCUDA_BACKEND_CUDA);
+                vmx_cuda_set_quality(enc, 80);
+                fixQuality(enc);
+                if (vmx_cuda_set_queue_depth(enc, depth)) { ok = false; }
+                std::vector<uint8_t> got((size_t)w * h * 4 + 65536);
+                // One pass to warm the slots, then the measured run.
+                for (int warm = 0; ok && warm < 2; warm++) {
+                    const int n = warm ? frames : depth * 2;
+                    const Clock::time_point t0 = Clock::now();
+                    long long sum = 0;
+                    int submitted = 0, collected = 0;
+                    while (ok && collected < n) {
+                        if (submitted < n && vmx_cuda_encode_in_flight(enc) < depth) {
+                            const int i = submitted % kRing;
+                            int st;
+                            if (cs.packed >= 0) {
+                                const int stride = (int)(bytes / h);
+                                if (pass == 0) {
+                                    st = vmx_cuda_encode_submit_packed(enc, cs.packed,
+                                                                       in[i].data(), stride, 0);
+                                } else {
+                                    const uint8_t* dp[4] = { dev[i], nullptr, nullptr, nullptr };
+                                    const int ds[4] = { stride, 0, 0, 0 };
+                                    st = vmx_cuda_encode_submit_device(enc, cs.packed, dp, ds,
+                                                                       0, nullptr);
+                                }
+                            } else {
+                                const uint8_t* sp[4] = { nullptr, nullptr, nullptr, nullptr };
+                                size_t at = 0;
+                                for (int pl = 0; pl < cs.planes; pl++) {
+                                    sp[pl] = (pass == 0 ? in[i].data() : dev[i]) + at;
+                                    at += (size_t)planeStride[pl] * h;
+                                }
+                                st = pass == 0
+                                         ? vmx_cuda_encode_submit_planes(enc, cs.bytes, sp,
+                                                                         planeStride, 0)
+                                         : vmx_cuda_encode_submit_device_planes(
+                                               enc, cs.bytes, sp, planeStride, 0, nullptr);
+                            }
+                            if (st) { printf("  submit failed (%d)\n", st); ok = false; break; }
+                            submitted++;
+                            continue;
+                        }
+                        int got_n = 0;
+                        if (vmx_cuda_encode_retrieve(enc, got.data(), (int)got.size(),
+                                                     &got_n)) { ok = false; break; }
+                        sum += got_n;
+                        collected++;
+                    }
+                    if (warm && ok) {
+                        const double ms = std::chrono::duration<double, std::milli>(
+                                              Clock::now() - t0).count();
+                        fps[pass] = n * 1000.0 / ms;
+                        total[pass] = sum;
+                    }
+                }
+                vmx_cuda_destroy(enc);
+            }
+            for (int i = 0; i < kRing; i++) cudaFree(dev[i]);
+            if (!ok) { printf("  %4dx%-4d %-6s: failed\n", w, h, cs.name); failures++; continue; }
+            printf("  %4dx%-4d %-6s: host %7.1f fps   device %7.1f fps   %+6.1f%%%s\n",
+                   w, h, cs.name, fps[0], fps[1],
+                   (fps[1] / fps[0] - 1.0) * 100.0,
+                   total[0] == total[1] ? "" : "   BYTES DIFFER");
+        }
+
+        // The decode side of the same question: the planes written into the
+        // caller's memory, on the host and in CUDA memory.
+        printf("== decode into device memory ==\n");
+        struct OCase { int w, h; const char* name; int planes; int bytes; };
+        const OCase outs[] = {
+            { 1920, 1080, "422p",   3, 1 },
+            { 1920, 1080, "422pa",  4, 1 },
+            { 1920, 1080, "422p10", 3, 2 },
+            { 3840, 2160, "422p",   3, 1 },
+            { 3840, 2160, "422pa",  4, 1 },
+            { 3840, 2160, "422p10", 3, 2 },
+        };
+        const char* onlyCase = getenv("VMXCUDA_BENCH_CASE");
+        for (const OCase& cs : outs) {
+            const int w = cs.w, h = cs.h;
+            if (onlyCase && strcmp(onlyCase, cs.name)) continue;
+            const int frames = w > 2000 ? 120 : 300;
+            const int planeStride[4] = { w * cs.bytes, w / 2 * cs.bytes, w / 2 * cs.bytes,
+                                         cs.planes == 4 ? w * cs.bytes : 0 };
+            const int clamp = cs.bytes == 2 ? 1023 : 0;
+            size_t planeBytes = 0;
+            for (int p = 0; p < cs.planes; p++) planeBytes += (size_t)planeStride[p] * h;
+
+            // One packet to decode over and over, and one destination per
+            // frame in flight: the decode writes these on the slot's own
+            // stream, so a shared one would be raced for.
+            VMXCUDA* enc = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709, cs.planes);
+            if (!enc) { printf("create failed\n"); return 1; }
+            vmx_cuda_set_backend(enc, VMXCUDA_BACKEND_CUDA);
+            vmx_cuda_set_quality(enc, 80);
+            std::vector<uint8_t> bgra, input, packet((size_t)w * h * 4 + 65536);
+            int stride = 0;
+            fillBGRA(bgra, w, h, 1);
+            toFormat(bgra, w, h, cs.planes == 4 ? "uyva" : "uyvy", input, stride);
+            if (encodeWith(enc, VMXCUDA_BACKEND_CUDA, cs.planes == 4 ? "uyva" : "uyvy",
+                           input, stride, w, h))
+                return 1;
+            const int packetBytes = vmx_cuda_save(enc, packet.data(), (int)packet.size());
+            vmx_cuda_destroy(enc);
+            if (packetBytes <= 0) { printf("  reference encode failed\n"); return 1; }
+
+            // VMXCUDA_BENCH_DEPTH overrides the queue depth, to tell a
+            // concurrency effect from a per-frame one.
+            const char* depthEnv = getenv("VMXCUDA_BENCH_DEPTH");
+            const int depth = depthEnv ? atoi(depthEnv) : 3;
+            std::vector<uint8_t*> dev(depth, nullptr);
+            bool ok = true;
+            for (int i = 0; i < depth; i++)
+                if (cudaMalloc((void**)&dev[i], planeBytes) != cudaSuccess) ok = false;
+            if (!ok) { printf("  %4dx%-4d %-6s: device alloc failed\n", w, h, cs.name); continue; }
+
+            // VMXCUDA_BENCH_PASS runs one side only, so a profiler sees just
+            // that one.
+            const char* passEnv = getenv("VMXCUDA_BENCH_PASS");
+            const int onlyPass = passEnv ? atoi(passEnv) : -1;
+            double fps[2] = { 0, 0 };
+            for (int pass = 0; pass < 2 && ok; pass++) {
+                if (onlyPass >= 0 && pass != onlyPass) continue;
+                VMXCUDA* dec = vmx_cuda_create_ex(w, h, 0, VMXCUDA_COLORSPACE_BT709,
+                                                  cs.planes);
+                if (!dec) { printf("create failed\n"); return 1; }
+                vmx_cuda_set_backend(dec, VMXCUDA_BACKEND_CUDA);
+                vmx_cuda_set_high_depth(dec, cs.bytes == 2);
+                if (vmx_cuda_set_queue_depth(dec, depth)) ok = false;
+                std::vector<std::vector<uint8_t>> host(depth);
+                for (int i = 0; i < depth; i++) host[i].assign(planeBytes, 0);
+                for (int warm = 0; ok && warm < 2; warm++) {
+                    const int n = warm ? frames : depth * 2;
+                    const Clock::time_point t0 = Clock::now();
+                    int submitted = 0, collected = 0;
+                    while (ok && collected < n) {
+                        if (submitted < n && vmx_cuda_decode_in_flight(dec) < depth) {
+                            const int i = submitted % depth;
+                            uint8_t* base = pass == 0 ? host[i].data() : dev[i];
+                            uint8_t* dp[4] = { nullptr, nullptr, nullptr, nullptr };
+                            size_t off = 0;
+                            for (int pl = 0; pl < cs.planes; pl++) {
+                                dp[pl] = base + off;
+                                off += (size_t)planeStride[pl] * h;
+                            }
+                            const int st =
+                                pass == 0
+                                    ? vmx_cuda_decode_submit_to_planes(
+                                          dec, packet.data(), packetBytes, cs.bytes, dp,
+                                          planeStride, clamp)
+                                    : vmx_cuda_decode_submit_planes_to_device(
+                                          dec, packet.data(), packetBytes, cs.bytes, dp,
+                                          planeStride, clamp);
+                            if (st) { printf("  submit failed (%d)\n", st); ok = false; break; }
+                            submitted++;
+                            continue;
+                        }
+                        if (vmx_cuda_decode_retrieve(dec)) { ok = false; break; }
+                        collected++;
+                    }
+                    if (warm && ok)
+                        fps[pass] = n * 1000.0 /
+                                    std::chrono::duration<double, std::milli>(
+                                        Clock::now() - t0).count();
+                }
+                vmx_cuda_destroy(dec);
+            }
+            for (int i = 0; i < depth; i++) cudaFree(dev[i]);
+            if (!ok) { printf("  %4dx%-4d %-6s: failed\n", w, h, cs.name); failures++; continue; }
+            printf("  %4dx%-4d %-6s: host %7.1f fps   device %7.1f fps   %+6.1f%%\n",
+                   w, h, cs.name, fps[0], fps[1], (fps[1] / fps[0] - 1.0) * 100.0);
+        }
+    }
+
+#endif
+    if (cmd == "device" && !devices) {
+        fprintf(stderr, "no CUDA device\n");
+        return 1;
     }
 
     if (cmd == "bench" || cmd == "all") {

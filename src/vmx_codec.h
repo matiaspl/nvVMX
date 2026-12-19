@@ -12,6 +12,14 @@ struct SliceStreams {
     std::vector<uint8_t> ac;
 };
 
+// Where a slice's two streams sit inside the packet the caller handed to
+// load(). The GPU decoder uploads the packet as it stands and decodes from
+// these offsets, so the payload is never copied on the host.
+struct SliceSpan {
+    uint32_t dcOff, dcLen;
+    uint32_t acOff, acLen;
+};
+
 // Quantised coefficient block in zig-zag order, DC first.
 struct BlockCoeffs {
     int16_t c[64];
@@ -92,10 +100,23 @@ public:
     int write_header(uint8_t* dst) const;
     size_t save(uint8_t* dst, size_t cap);
     size_t preview_length() const;
-    Err    load(const uint8_t* data, size_t len);
+    // The GPU encoder assembles the packet on the device and never fills
+    // slices(), so it reports the preview prefix its packing kernel measured.
+    void set_preview_length(size_t n) { previewLen_ = n; }
+    // Parses the container. With copyPayload the per-slice bitstreams are
+    // copied into slices() for the host decoder; without it only spans() is
+    // filled and the payload stays in the caller's buffer, which is what the
+    // GPU decoder wants. Either way the header's quality and dcShift are
+    // applied and the quantisation tables rebuilt.
+    Err    load(const uint8_t* data, size_t len, bool copyPayload = true);
+
+    // Drops the previous frame's bitstreams. Called before an encode fills
+    // them, on the host or from the GPU backend.
+    void reset_streams();
 
     std::vector<SliceStreams>& slices() { return slices_; }
     const std::vector<SliceStreams>& slices() const { return slices_; }
+    const std::vector<SliceSpan>& spans() const { return spans_; }
 
     int blocks_x(int p) const { return planeStride_[p] >> 3; }
 
@@ -107,7 +128,6 @@ private:
 
     void free_buffers();
     void compute_tables();
-    void reset_streams();
 
     Err transform_encode_slice(int sliceIndex, int plane);
     Err transform_decode_slice(int sliceIndex, int plane);
@@ -125,6 +145,12 @@ private:
     std::vector<uint16_t> planeMem_[4];
     PlaneCoeffs coeffMeta_[4];
     std::vector<SliceStreams> slices_;
+    std::vector<SliceSpan> spans_;
+    // Which of the two holds the current frame's stream lengths: slices_ after
+    // an encode or a copying load, spans_ after a load that kept the payload
+    // where it was.
+    bool payloadCopied_ = true;
+    size_t previewLen_ = 0;     // nonzero: measured by the device packer
     uint16_t dq_[64] = {0};
     int      qualityScalar_[64];
 };

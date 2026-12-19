@@ -76,7 +76,9 @@ cmake --build build -j
 
 `tools/check_cuda_syntax.sh` type-checks the kernels without a toolkit or GPU
 (useful in CI): it runs clang's CUDA front end in host-only mode against
-`tests/cuda_stub/cuda_runtime.h`.
+`tests/cuda_stub/cuda_runtime.h`. `tools/check_device_reader.sh` goes further
+on the same stub and actually runs the device bit reader on the host, against
+every codeword length and byte alignment the bitstream can present.
 
 ## Using it
 
@@ -96,6 +98,77 @@ vmx_cuda_decode_bgra(dec, dst, dstStride);
 The API mirrors libvmx (`VMX_Create` / `VMX_Encode*` / `VMX_SaveTo` / ...), so
 it can replace `libvmx` behind `libomt` with a rename, or be used directly.
 `include/nvvmx.h` is the full surface.
+
+### Frames in flight
+
+Those calls each run a frame to completion, so the GPU idles while the host
+prepares the next one. Set a queue depth and submit instead, and the library
+keeps that many frames on their own streams at once:
+
+```c
+vmx_cuda_set_queue_depth(enc, 3);
+for (;;) {
+    while (have_frame() && vmx_cuda_encode_in_flight(enc) < 3)
+        vmx_cuda_encode_submit_packed(enc, VMXCUDA_FMT_UYVY, next_frame(), stride, 0);
+    if (!vmx_cuda_encode_in_flight(enc)) break;
+    int n = 0;
+    vmx_cuda_encode_retrieve(enc, packet, sizeof packet, &n);   // oldest first
+    write_packet(packet, n);
+}
+```
+
+The decoder is the same, except that the destination is given at submit, so
+`vmx_cuda_decode_retrieve()` only waits:
+
+```c
+vmx_cuda_set_queue_depth(dec, 3);
+vmx_cuda_decode_submit_packed(dec, packet, n, VMXCUDA_FMT_BGRA, dst, dstStride);
+...
+vmx_cuda_decode_retrieve(dec);          // dst is filled when this returns
+```
+
+Packets and frames come out in submission order. Each extra frame in flight
+costs that frame's buffers: tens of MB at 1080p, a few hundred at 2160p. The
+default depth is 1, which behaves exactly as the calls above and allocates
+nothing extra. On an RTX 4000 Ada three frames in flight is 2.3-3.2x one at a
+time for encode and 1.5-2.5x for decode; the encode saturates at depth 3, the
+decode keeps gaining to about 5. See
+[docs/benchmarks](docs/benchmarks/2026-12-16-rtx4000ada-frames-in-flight.md).
+Rate control reacts to a frame's size when its packet is collected, so with a
+queue it follows the target bitrate a queue's length later.
+
+### Encoding a frame that is already on the GPU
+
+A caller whose frame is already in CUDA memory -- from its own kernels, a
+hardware decoder or a CUDA filter -- can hand it over as it is, and nothing is
+uploaded:
+
+```c
+const uint8_t* planes[4] = { devY, devU, devV, NULL };
+const int stride[4] = { yPitch, uvPitch, uvPitch, 0 };
+vmx_cuda_set_queue_depth(enc, 3);
+vmx_cuda_encode_submit_device_planes(enc, 1, planes, stride, 0, myStream);
+...
+vmx_cuda_encode_retrieve(enc, packet, sizeof packet, &n);
+```
+
+The decoder does the same in reverse, writing its planes into the caller's CUDA
+memory with `vmx_cuda_decode_planes_to_device()` and
+`vmx_cuda_decode_submit_planes_to_device()`. Per frame that is worth 36% to
+229%, most of which survives with frames in flight; see
+[docs/benchmarks](docs/benchmarks/2026-12-17-rtx4000ada-device-planar-decode.md)
+for the one combination where it does not (1080p 4:2:2 with alpha, three frames
+in flight).
+
+`vmx_cuda_encode_submit_device()` takes the packed formats the same way, plus
+NV12 and YV12, with one pointer per plane. Two rules come with reading a frame
+in place: pass the stream the frame was produced on, which the codec waits for
+before reading it, and keep the frame valid and unwritten until
+`vmx_cuda_encode_retrieve()` has returned its packet. There is no synchronous
+form -- a queue of depth 1 already waits for each frame in turn. The saving is
+10-20% for 8-bit input and 57-73% for ten bits, where the upload was almost the
+whole cost of the frame; see
+[docs/benchmarks](docs/benchmarks/2026-12-17-rtx4000ada-device-input-encode.md).
 
 ### Backends
 
@@ -163,7 +236,13 @@ Three independent checks, all reproducible:
      decoder differences on dense noise.
 2. **Backend equivalence** (`tests/vmx_gpu_tests.cpp`): CPU and CUDA
    backends must produce byte-identical streams for every format, size,
-   profile and quality tested, and identical decoded pixels.
+   profile and quality tested, and identical decoded pixels. Its `pipeline`
+   command adds the queue: with 1 to 4 frames in flight, packed and planar
+   encode and decode must match what the same frames produce one at a time,
+   and the queue must report full and empty where it should. It encodes every
+   case twice, from host memory and from CUDA memory, so device input is held
+   to the same byte identity. Its `device` command reports what reading the
+   frame in place saves.
 3. **Unit tests** (`tests/vmx_tests.cpp`): bitstream round-trip, sizes from
    16x16 to 8K, alpha preservation, preview decode.
 
@@ -237,7 +316,13 @@ make -j4 ffmpeg ffprobe
 ./ffmpeg -hide_banner -h decoder=vmx_cuda
 ```
 
-Select the CUDA implementation with `-c:v vmx_cuda`. FFprobe reports the stream codec as `vmx1`. AVI preserves frame boundaries, dimensions,
+Select the CUDA implementation with `-c:v vmx_cuda`. Both the encoder and the
+decoder take `-async_depth`, the number of frames they keep in flight on the
+GPU, which delays their output by that many frames. The decoder defaults to 3
+and gains 19-56% by it. The encoder defaults to 1, because for a software frame
+the FFmpeg encode is host-bound and a queue gains there only at 1080p; a caller
+that can feed it faster than the FFmpeg CLI does should raise it. CUDA input
+always uses the queue, at depth 1 if that is all that is asked for. FFprobe reports the stream codec as `vmx1`. AVI preserves frame boundaries, dimensions,
 timing and the `VMX1` tag. The encoder also writes stream metadata for the
 decoder. For an 8-bit 4:2:2 file round trip:
 
@@ -256,6 +341,29 @@ hardware frame. For example, pass decoded frames to NVENC:
 ./ffmpeg -hwaccel cuda -hwaccel_output_format cuda -c:v vmx_cuda -i clip.avi -an -c:v h264_nvenc encoded.mkv
 ```
 
+A CUDA output frame holds 8-bit BGRA or BGR0 by default, which is what FFmpeg's
+own CUDA consumers take. `-cuda_format planar` makes it hold the stream's own
+`yuv422p`, `yuva422p` or `yuv422p10le` instead, for a consumer that wants YUV;
+a ten-bit stream uses planar frames automatically, since packed RGB would throw
+the depth away. Both are written straight into the frame, with nothing crossing
+to the host.
+
+The encoder reads CUDA frames too, so a frame a hardware decoder or a CUDA
+filter produced never makes the round trip:
+
+```sh
+./ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i input.mkv -c:v vmx_cuda clip.mov
+```
+
+From CUDA memory it takes every format it takes in software except `p216le`
+(OMT's P216 is low-aligned and FFmpeg's high-aligned, and the shift that
+reconciles them is a host pass), plus `nv12` and `yuv420p`, which it accepts
+only from CUDA memory: a software caller should hand over 4:2:2 and keep the
+chroma, but a frame NVDEC just produced is already 4:2:0 and reading it in
+place beats moving it twice to convert it. Ten-bit 4:2:2 goes through
+`yuv422p10le`. The encoder keeps the queue on for CUDA input, since the frame
+is read where it lies rather than copied in.
+
 The software-frame decoder also supports 10-bit planar 4:2:2 and 8-bit 4:2:2
 with alpha. P216 encoder input uses the upper ten bits of each sample.
 VMX1 encoding accepts software frames and produces standard compressed
@@ -267,6 +375,18 @@ one-frame encoding and decoding through the libavcodec API.
 
 * The GPU encoder assigns one worker per slice/plane stream. Dense content can
   increase the work per stream. The benchmark above uses a synthetic fixture.
+  `tools/gpu_bench.sh` measures it. The encoder's entropy stage now runs a warp
+  per stream. The decoder's runs one thread per slice, which is all the format
+  allows: a slice's planes are concatenated without offsets of their own, so
+  there is no more parallelism in the bitstream to find, and with 136 streams at
+  1080p against 192 schedulers the kernel's duration is the time one thread
+  takes over one AC stream. Two passes have gone into making that thread's
+  codeword cheap: the chain from the window to the next codeword's position is
+  six instructions where it was ten, and the leading-zero count in it is taken a
+  codeword ahead, so the thread is not left standing on it. The second pass is
+  worth 1.50-1.68x on the kernel, and the two compose to roughly 2.3-2.6x.
+  `docs/optimisation-plan.md` records this and the other known bottlenecks, and
+  `docs/benchmarks/` the runs behind them.
 * Interlaced encoding is not implemented (the header flag is understood; the
   reference only supports 480/576/1080 interlaced anyway).
 * The FFmpeg wrapper needs an in-tree patch: FFmpeg has no runtime codec
@@ -274,7 +394,47 @@ one-frame encoding and decoding through the libavcodec API.
 * Planar frames filled through `vmx_cuda_plane_ptr()` are uploaded to the GPU
   on `vmx_cuda_encode_planar()`, and a GPU decode fills the device planes: call
   `vmx_cuda_download_planes()` before reading them on the host. The packed
-  decoders do not need it.
+  decoders do not need it. For 8-bit or 10-bit planar buffers of your own,
+  prefer `vmx_cuda_encode_from_planes()` and `vmx_cuda_decode_to_planes()`:
+  they take the planes at their own sample width and widen or narrow the
+  samples on the GPU, so no host pass over the image is needed. The FFmpeg
+  wrapper uses them for `yuv422p`, `yuva422p` and `yuv422p10`.
+* Frames in flight delay the output by the queue depth, so a latency-critical
+  caller should use depth 1 (`-async_depth 1` through FFmpeg). Rate control
+  also reacts a queue's length later, which changes the quality trajectory of
+  the first frames, not the stream's validity.
+* A software FFmpeg encode is bounded by moving the frame, not by the codec:
+  with frames in flight the wrapper and library together cost 1.93 ms of a
+  2160p frame, 1.72 ms of which is the upload itself, running at host memory
+  speed. CUDA input removes that, and is worth 10-20% for 8-bit and 57-73% for
+  ten bits at the codec -- but behind a slower producer it shows up as nothing
+  at all: an NVDEC chain is decode-bound, and FFmpeg overlaps the download it
+  replaces with the decode.
+* Ten-bit 4:2:0 cannot be handed over in CUDA memory yet (`p010`, `p016`,
+  `p216`): see `docs/optimisation-plan.md` item 27.
+* With both ends of the round trip gone, what is left of a frame is kernels.
+  Both transform kernels spent their time addressing a 256-byte table rather
+  than transforming: a `__constant__` read with a lane-dependent index is
+  replayed once per distinct address, and the basis matrix cost 17 of them a
+  warp, which held the address unit at 98-99% of peak while every arithmetic
+  pipe sat under 14%. Copying the tables into shared memory, laying each out
+  along the axis its pass reads, and dropping a runtime division made
+  `k_dequant_idct` 4.8x faster and `k_fdct_quant` 3.2x, bit-for-bit identical;
+  FFmpeg decode gains 11-86%, most on content with few coefficients. See
+  `docs/benchmarks/2026-12-19-rtx4000ada-transform-tables.md`. Plan items 15,
+  16 and 17 were dropped on measurement in the course of it -- none of the three
+  was what limited these kernels, and DRAM throughput never rose above 17%.
+* That puts the entropy decoder back as the decode path at every size, 51-88%
+  of decode kernel time. Its remaining cost is branches, three per codeword, at
+  about 30% of its stalls, and it is not memory-bound at any size: at 2160p
+  with four planes its L2 hit rate is 76% and DRAM throughput 3.6% of peak,
+  which is why plan item 13 was dropped rather than done. What is left is the
+  grid rather than the chain -- 270 streams against 192 schedulers -- and
+  widening it means either a second pass over the bitstream or per-section
+  lengths written at encode time.
+* `k_packet_layout` is the largest unexamined kernel and now the second largest
+  of any: 762 µs a frame at 2160p, ahead of entropy decode and either
+  transform. No plan item covered it until it turned up in this measurement.
 * OMT transport is out of scope: this is the codec, not the network layer.
 
 ## Licence

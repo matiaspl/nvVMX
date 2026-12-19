@@ -38,6 +38,13 @@ void launch_uv420_to_planar(const uint8_t* srcU, const uint8_t* srcV, int srcStr
                             uint16_t* u, uint16_t* v, int uvStride, int width,
                             int height, void* stream);
 
+// --- native-width planar output (16 bit planes -> 8 or 16 bit samples) -----
+// clampTo <= 0 clamps nothing.
+void launch_plane_to_u8(const uint16_t* src, int srcStride, uint8_t* dst, int dstStride,
+                        int width, int height, int clampTo, void* stream);
+void launch_plane_to_u16(const uint16_t* src, int srcStride, uint16_t* dst, int dstStride,
+                         int width, int height, int clampTo, void* stream);
+
 // --- colour conversion (planar -> packed) ---------------------------------
 void launch_planar_to_bgra(PlanarYUV src, const uint16_t* a, uint8_t* dst, int dstStride,
                            int width, int height, int withAlpha, const int* table,
@@ -75,6 +82,10 @@ struct PacketHeader {
     uint8_t data[5];
     int length;
 };
+// Builds the whole VMX1 packet in `dst`: header, the per-slice DC section,
+// then the AC section. `result` is two uint32 on the device: the packet's byte
+// length, zero if it did not fit or a stream overflowed its arena, and the
+// prefix of it a 1/8 preview needs.
 void launch_pack_packet(const EncodeStream* streams, PayloadOffsets* offsets, int slices,
                         int planes, PacketHeader header, uint8_t* dst, int capacity,
                         uint32_t* result, void* stream);

@@ -15,7 +15,13 @@ namespace vmx {
 namespace cuda {
 
 // Basis matrix, built on the host from the same constants as vmx_transform.cpp.
-__constant__ float c_basis[64];   // [u * 8 + x]
+// In device global memory rather than constant memory although it never
+// changes within a frame: the only reads of it are the shared-memory copies the
+// transform kernels make, which take one table entry per thread, and constant
+// memory serves a divergent index one address at a time where a global read of
+// the same 64 words is two coalesced sectors out of L1. See the note on
+// TransformTables below.
+__device__ float c_basis[64];     // [u * 8 + x]
 
 __device__ __forceinline__ int32_t round_away(float v)
 {
@@ -138,6 +144,32 @@ __global__ void k_planar_copy_u8(const uint8_t* src, int srcStride, uint16_t* ds
     dst[(size_t)row * dstStride + x] = src[(size_t)row * srcStride + x];
 }
 
+// Native-width planar output. The decoded planes are 16 bit; a caller that
+// wants 8 bit samples, or 10 bit samples in a 16 bit container, gets the
+// narrowing and the clamp here instead of in a host pass over the image.
+// clampTo <= 0 clamps nothing.
+__global__ void k_plane_to_u8(const uint16_t* src, int srcStride, uint8_t* dst,
+                              int dstStride, int width, int height, int clampTo)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || row >= height) return;
+    int v = src[(size_t)row * srcStride + x];
+    if (clampTo > 0 && v > clampTo) v = clampTo;
+    dst[(size_t)row * dstStride + x] = (uint8_t)v;
+}
+
+__global__ void k_plane_to_u16(const uint16_t* src, int srcStride, uint16_t* dst,
+                               int dstStride, int width, int height, int clampTo)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || row >= height) return;
+    int v = src[(size_t)row * srcStride + x];
+    if (clampTo > 0 && v > clampTo) v = clampTo;
+    dst[(size_t)row * dstStride + x] = (uint16_t)v;
+}
+
 // NV12/YV12 style 4:2:0 chroma: every source row feeds two destination rows
 __global__ void k_uv420_to_planar(const uint8_t* srcU, const uint8_t* srcV, int srcStride,
                                   uint16_t* u, uint16_t* v, int uvStride, int width,
@@ -257,62 +289,138 @@ __global__ void k_planar_to_p216(const uint16_t* y, int yStride, const uint16_t*
 
 // ---------------------------------------------------------------------------
 // Transform: each group of 64 threads computes one 8x8 tile.
-__constant__ uint8_t c_zigzag[64];
+__device__ uint8_t c_zigzag[64];   // global for the same reason as c_basis
 constexpr int tilesPerBlock = 4;
 
+// Both transform kernels read the basis at an index that depends on the
+// thread's own row or column, and the zigzag at its lane. Constant memory
+// serves one address per cycle, so a divergent index there is replayed once per
+// distinct address: 8 for a basis row, 32 for the zigzag, about 128 replays a
+// warp over the two passes. That alone had the address unit at 98-99% of peak
+// with every other pipe under 14%
+// (docs/benchmarks/2026-12-19-rtx4000ada-transform-tables.md). Copied into
+// shared memory once per CUDA block, the same reads are one access each.
+//
+// Each pass reads eight basis values along one axis at an offset its thread
+// fixes, so the copy is laid out along that axis and the eight are one aligned
+// run: two vector loads instead of eight scalar ones, and the loads are what
+// these kernels are bound by once the address unit is out of the way. The
+// forward transform wants the basis as it comes and the inverse wants it
+// transposed, which is the only difference between the two copies.
+//
+// The rows are padded to twelve floats, not eight: the run has to stay 16-byte
+// aligned to vectorise, which rules out the nine that would be enough on its
+// own, and at eight the threads four apart would share a bank. Twelve is the
+// smallest multiple of four that spreads all eight rows over distinct banks.
+constexpr int basisStride = 12;
+
+// The intermediate is written across and read down, so it is padded for the
+// same two reasons as the basis: twelve keeps the read 16-byte aligned, which
+// is what lets eight floats become two loads, and spreads the eight rows over
+// distinct banks where eight would put the threads four apart in one.
+constexpr int tmpStride = 12;
+
+struct TransformTables {
+    float basis[8 * basisStride];
+    int   scan[64];             // int, not uint8_t, so a lane-indexed read is
+                                // one word per bank rather than four to a bank
+};
+
+// Called by all 256 threads, the first 64 of which do the copying. byColumn
+// transposes, for the pass that reads down the basis rather than across it.
+template <bool byColumn>
+__device__ __forceinline__ void load_tables(TransformTables& t, int tid)
+{
+    if (tid < 64) {
+        const int a = tid >> 3, b = tid & 7;
+        t.basis[(byColumn ? b : a) * basisStride + (byColumn ? a : b)] = c_basis[tid];
+        // The inverse transform takes coefficients in scan order and needs the
+        // raster place of each. The forward one ends holding a raster place and
+        // needs where that goes in the scan, which is the same table read
+        // backwards -- and writing it backwards here saves the forward kernel a
+        // whole pass through shared memory to permute its results.
+        const int raster = c_zigzag[tid];
+        if (byColumn) t.scan[tid] = raster;
+        else          t.scan[raster] = tid;
+    }
+    __syncthreads();
+}
+
+// The grid is two-dimensional: one row of tiles per blockIdx.y. Deriving the
+// tile's row and column from a flat index instead costs a division by a value
+// only known at run time, which the compiler expands to about twenty
+// instructions, on every thread of every tile.
 __global__ void k_fdct_quant(const uint16_t* plane, int stride, int blocksPerRow,
-                             int blockCount, int addVal, const uint16_t* dq,
+                             int addVal, const uint16_t* dq,
                              int dcShift, int16_t* out)
 {
-    __shared__ float tile[tilesPerBlock][64], tmp[tilesPerBlock][64];
+    __shared__ float tile[tilesPerBlock][64], tmp[tilesPerBlock][8 * tmpStride];
+    __shared__ TransformTables tab;
     const int lane = threadIdx.x, group = threadIdx.y;
-    const int block = blockIdx.x * tilesPerBlock + group;
+    load_tables<false>(tab, group * 64 + lane);
+    const int bx = blockIdx.x * tilesPerBlock + group, by = blockIdx.y;
+    const int block = by * blocksPerRow + bx;
     const int row = lane / 8, col = lane % 8;
-    const size_t pixel = (size_t)(block / blocksPerRow * 8 + row) * stride
-                         + block % blocksPerRow * 8 + col;
-    tile[group][lane] = block < blockCount ? (float)((int)plane[pixel] + addVal) : 0;
+    const size_t pixel = (size_t)(by * 8 + row) * stride + bx * 8 + col;
+    tile[group][lane] = bx < blocksPerRow ? (float)((int)plane[pixel] + addVal) : 0;
     __syncthreads();
     float sum = 0;
 #pragma unroll
-    for (int x = 0; x < 8; ++x) sum += tile[group][row * 8 + x] * c_basis[col * 8 + x];
-    tmp[group][lane] = sum;
+    for (int x = 0; x < 8; ++x)
+        sum += tile[group][row * 8 + x] * tab.basis[col * basisStride + x];
+    // Held transposed: the second pass wants a column of it, and a column at
+    // this stride is eight separate shared loads where a row is two vector
+    // ones. The scatter costs nothing -- the 32 lanes of a warp still land in
+    // 32 distinct banks -- and the summation order is untouched.
+    tmp[group][col * tmpStride + row] = sum;
     __syncthreads();
     sum = 0;
 #pragma unroll
-    for (int y = 0; y < 8; ++y) sum += tmp[group][y * 8 + col] * c_basis[row * 8 + y];
-    tile[group][lane] = sum;
-    __syncthreads();
-    if (block >= blockCount) return;
-    int raster = c_zigzag[lane];
-    int value = round_away(16.0f * tile[group][raster] / (float)dq[raster]);
+    for (int y = 0; y < 8; ++y)
+        sum += tmp[group][col * tmpStride + y] * tab.basis[row * basisStride + y];
+    if (bx >= blocksPerRow) return;
+    // This thread holds the coefficient at its own raster place, so it
+    // quantises with that place's divisor and writes where the scan puts it.
+    // Going the other way round -- picking up another thread's coefficient to
+    // write at a fixed place -- is what the shared round trip here used to be
+    // for, and the scan table read backwards replaces it.
+    int value = round_away(16.0f * sum / (float)dq[lane]);
     if (lane == 0 && dcShift > 0) value = (value + (1 << (dcShift - 1))) >> dcShift;
-    out[(size_t)block * 64 + lane] = (int16_t)(value < -32768 ? -32768 : value > 32767 ? 32767 : value);
+    out[(size_t)block * 64 + tab.scan[lane]] =
+        (int16_t)(value < -32768 ? -32768 : value > 32767 ? 32767 : value);
 }
 
+// Two-dimensional grid, for the reason given on k_fdct_quant.
 __global__ void k_dequant_idct(const int16_t* in, const uint16_t* dq, int dcShift,
                                int maxVal, int addVal, uint16_t* plane, int stride,
-                               int blocksPerRow, int blockCount)
+                               int blocksPerRow)
 {
-    __shared__ float tile[tilesPerBlock][64], tmp[tilesPerBlock][64];
+    __shared__ float tile[tilesPerBlock][64], tmp[tilesPerBlock][8 * tmpStride];
+    __shared__ TransformTables tab;
     const int lane = threadIdx.x, group = threadIdx.y;
-    const int block = blockIdx.x * tilesPerBlock + group;
+    load_tables<true>(tab, group * 64 + lane);
+    const int bx = blockIdx.x * tilesPerBlock + group, by = blockIdx.y;
+    const int block = by * blocksPerRow + bx;
     const int row = lane / 8, col = lane % 8;
-    const int raster = c_zigzag[lane];
-    int value = block < blockCount ? in[(size_t)block * 64 + lane] : 0;
+    const int raster = tab.scan[lane];
+    int value = bx < blocksPerRow ? in[(size_t)block * 64 + lane] : 0;
     if (lane == 0 && dcShift > 0) value *= 1 << dcShift;
     tile[group][raster] = (float)value * (float)dq[raster] * (1.0f / 16.0f);
     __syncthreads();
     float sum = 0;
 #pragma unroll
-    for (int u = 0; u < 8; ++u) sum += tile[group][row * 8 + u] * c_basis[u * 8 + col];
-    tmp[group][lane] = sum;
+    for (int u = 0; u < 8; ++u)
+        sum += tile[group][row * 8 + u] * tab.basis[col * basisStride + u];
+    // Transposed, for the reason given in k_fdct_quant.
+    tmp[group][col * tmpStride + row] = sum;
     __syncthreads();
-    if (block >= blockCount) return;
+    if (bx >= blocksPerRow) return;
     sum = 0;
 #pragma unroll
-    for (int v = 0; v < 8; ++v) sum += tmp[group][v * 8 + col] * c_basis[v * 8 + row];
+    for (int v = 0; v < 8; ++v)
+        sum += tmp[group][col * tmpStride + v] * tab.basis[row * basisStride + v];
     int sample = round_away(sum + (float)addVal);
-    size_t pixel = (size_t)(block / blocksPerRow * 8 + row) * stride + block % blocksPerRow * 8 + col;
+    size_t pixel = (size_t)(by * 8 + row) * stride + bx * 8 + col;
     plane[pixel] = (uint16_t)(sample < 0 ? 0 : sample > maxVal ? maxVal : sample);
 }
 
@@ -413,6 +521,22 @@ void launch_planar_copy_u8(const uint8_t* src, int srcStride, uint16_t* dst,
                                                                dstStride, width, height);
 }
 
+void launch_plane_to_u8(const uint16_t* src, int srcStride, uint8_t* dst, int dstStride,
+                        int width, int height, int clampTo, void* stream)
+{
+    dim3 block(32, 8), grid = grid_pixels(width, height, 32, 8);
+    k_plane_to_u8<<<grid, block, 0, (cudaStream_t)stream>>>(src, srcStride, dst, dstStride,
+                                                            width, height, clampTo);
+}
+
+void launch_plane_to_u16(const uint16_t* src, int srcStride, uint16_t* dst, int dstStride,
+                         int width, int height, int clampTo, void* stream)
+{
+    dim3 block(32, 8), grid = grid_pixels(width, height, 32, 8);
+    k_plane_to_u16<<<grid, block, 0, (cudaStream_t)stream>>>(src, srcStride, dst, dstStride,
+                                                             width, height, clampTo);
+}
+
 void launch_uv420_to_planar(const uint8_t* srcU, const uint8_t* srcV, int srcStride,
                             uint16_t* u, uint16_t* v, int uvStride, int width,
                             int height, void* stream)
@@ -463,18 +587,22 @@ void launch_fdct_quant(const uint16_t* plane, int stride, int blocksPerRow,
                        int blockCount, int addVal, const uint16_t* dq, int dcShift,
                        int16_t* out, void* stream)
 {
-    int grid = (blockCount + tilesPerBlock - 1) / tilesPerBlock;
+    if (blocksPerRow <= 0 || blockCount <= 0) return;
+    dim3 grid((unsigned)((blocksPerRow + tilesPerBlock - 1) / tilesPerBlock),
+              (unsigned)(blockCount / blocksPerRow));
     k_fdct_quant<<<grid, dim3(64, tilesPerBlock), 0, (cudaStream_t)stream>>>(
-        plane, stride, blocksPerRow, blockCount, addVal, dq, dcShift, out);
+        plane, stride, blocksPerRow, addVal, dq, dcShift, out);
 }
 
 void launch_dequant_idct(const int16_t* in, const uint16_t* dq, int dcShift,
                          int maxVal, int addVal, uint16_t* plane, int stride,
                          int blocksPerRow, int blockCount, void* stream)
 {
-    int grid = (blockCount + tilesPerBlock - 1) / tilesPerBlock;
+    if (blocksPerRow <= 0 || blockCount <= 0) return;
+    dim3 grid((unsigned)((blocksPerRow + tilesPerBlock - 1) / tilesPerBlock),
+              (unsigned)(blockCount / blocksPerRow));
     k_dequant_idct<<<grid, dim3(64, tilesPerBlock), 0, (cudaStream_t)stream>>>(
-        in, dq, dcShift, maxVal, addVal, plane, stride, blocksPerRow, blockCount);
+        in, dq, dcShift, maxVal, addVal, plane, stride, blocksPerRow);
 }
 
 } // namespace cuda

@@ -35,7 +35,11 @@
 #ifndef __forceinline__
 #define __forceinline__ inline
 #endif
+#ifndef __launch_bounds__
+#define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
+#endif
 #else
+#define __launch_bounds__(...)
 #define __global__
 #define __device__
 #define __host__
@@ -66,6 +70,9 @@ enum cudaMemcpyKind {
     cudaMemcpyDeviceToDevice = 3
 };
 enum cudaStreamFlags { cudaStreamDefault = 0, cudaStreamNonBlocking = 1 };
+enum cudaHostAllocFlags { cudaHostAllocDefault = 0 };
+enum cudaEventFlags { cudaEventDefault = 0, cudaEventDisableTiming = 2 };
+typedef struct CUevent_st* cudaEvent_t;
 
 // --- API -------------------------------------------------------------------
 cudaError_t cudaMalloc(void** p, size_t n);
@@ -77,6 +84,13 @@ cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, 
 cudaError_t cudaMemcpy2DAsync(void* d, size_t dpitch, const void* s, size_t spitch,
                               size_t w, size_t h, cudaMemcpyKind k, cudaStream_t st);
 cudaError_t cudaMemcpyToSymbol(const void* sym, const void* src, size_t n);
+cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags);
+cudaError_t cudaFreeHost(void* p);
+cudaError_t cudaEventCreateWithFlags(cudaEvent_t* ev, unsigned flags);
+cudaError_t cudaEventDestroy(cudaEvent_t ev);
+cudaError_t cudaEventRecord(cudaEvent_t ev, cudaStream_t st);
+cudaError_t cudaEventSynchronize(cudaEvent_t ev);
+cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t ev, unsigned flags);
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t* st, unsigned flags);
 cudaError_t cudaStreamDestroy(cudaStream_t st);
 cudaError_t cudaStreamSynchronize(cudaStream_t st);
@@ -114,3 +128,71 @@ __device__ __host__ inline int __clz(unsigned v) { return v ? __builtin_clz(v) :
 __device__ __host__ inline int __clzll(unsigned long long v) { return v ? __builtin_clzll(v) : 64; }
 __device__ __host__ inline int __ffsll(long long v) { return __builtin_ffsll(v); }
 __device__ __host__ inline int __ffs(int v) { return __builtin_ffs(v); }
+__device__ __host__ inline unsigned __ldg(const unsigned* p) { return *p; }
+// Byte gather and funnel shift, with the real semantics: the decoder's reader
+// leans on them, so a wrong shape here would hide a wrong call there.
+__device__ __host__ inline unsigned __byte_perm(unsigned a, unsigned b, unsigned s)
+{
+    unsigned r = 0;
+    for (int i = 0; i < 4; i++) {
+        int sel = (int)((s >> (4 * i)) & 7);
+        unsigned src = (sel < 4) ? a : b;
+        r |= ((src >> (8 * (sel & 3))) & 0xff) << (8 * i);
+    }
+    return r;
+}
+__device__ __host__ inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned s)
+{
+    s &= 31;
+    return s ? ((hi << s) | (lo >> (32 - s))) : hi;
+}
+
+// Warp primitives. Only their shapes matter here: a host-only syntax check
+// never runs them, and a one-lane "warp" makes the identities below the
+// sensible answers.
+__device__ __host__ inline void __syncwarp(unsigned mask = 0xffffffffu) { (void)mask; }
+__device__ __host__ inline unsigned __activemask() { return 0xffffffffu; }
+__device__ __host__ inline unsigned __ballot_sync(unsigned mask, int pred)
+{
+    return pred ? mask : 0u;
+}
+__device__ __host__ inline int __any_sync(unsigned mask, int pred) { (void)mask; return pred; }
+__device__ __host__ inline int __all_sync(unsigned mask, int pred) { (void)mask; return pred; }
+template <typename T>
+__device__ __host__ inline T __shfl_sync(unsigned mask, T v, int src, int width = 32)
+{
+    (void)mask; (void)src; (void)width; return v;
+}
+template <typename T>
+__device__ __host__ inline T __shfl_up_sync(unsigned mask, T v, unsigned delta, int width = 32)
+{
+    (void)mask; (void)delta; (void)width; return v;
+}
+template <typename T>
+__device__ __host__ inline T __shfl_down_sync(unsigned mask, T v, unsigned delta, int width = 32)
+{
+    (void)mask; (void)delta; (void)width; return v;
+}
+template <typename T>
+__device__ __host__ inline T __shfl_xor_sync(unsigned mask, T v, int lanemask, int width = 32)
+{
+    (void)mask; (void)lanemask; (void)width; return v;
+}
+
+// Atomics, likewise shape-only.
+__device__ __host__ inline unsigned atomicOr(unsigned* a, unsigned v)
+{
+    unsigned old = *a; *a = old | v; return old;
+}
+__device__ __host__ inline int atomicOr(int* a, int v)
+{
+    int old = *a; *a = old | v; return old;
+}
+__device__ __host__ inline unsigned atomicAdd(unsigned* a, unsigned v)
+{
+    unsigned old = *a; *a = old + v; return old;
+}
+__device__ __host__ inline int atomicAdd(int* a, int v)
+{
+    int old = *a; *a = old + v; return old;
+}

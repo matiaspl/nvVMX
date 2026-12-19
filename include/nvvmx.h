@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -60,6 +61,19 @@ VMXCUDA_API void vmx_cuda_destroy(VMXCUDA* instance);
 VMXCUDA_API int vmx_cuda_set_backend(VMXCUDA* instance, int backend);
 VMXCUDA_API int vmx_cuda_get_backend(VMXCUDA* instance);
 VMXCUDA_API int vmx_cuda_device_count(void);
+
+/* Page-locked host memory, for the frame buffers passed to the encoders and
+ * filled by the decoders. A pageable buffer forces the driver to stage every
+ * transfer through a pinned buffer of its own, which makes the library's
+ * uploads and downloads block; a page-locked one does not. Measured worth
+ * 12-15% on encode and about 7% on decode for a caller that is otherwise
+ * synchronous -- see docs/benchmarks. Returns NULL without a usable device, or
+ * for a zero size, so a caller that cannot get one should fall back to its own
+ * allocation rather than fail. Free only with vmx_cuda_host_free(). Both are
+ * independent of any instance; allocating is slow enough (milliseconds for a
+ * frame) that it belongs in a caller's setup, not its frame loop. */
+VMXCUDA_API void* vmx_cuda_host_alloc(size_t bytes);
+VMXCUDA_API void  vmx_cuda_host_free(void* buffer);
 VMXCUDA_API const char* vmx_cuda_backend_name(int backend);
 
 /* parameters ------------------------------------------------------------- */

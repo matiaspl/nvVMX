@@ -220,6 +220,10 @@ int vmx_cuda_get_backend(VMXCUDA* inst) { return inst ? inst->backend : VMXCUDA_
 
 int vmx_cuda_device_count(void) { return cudaDeviceCount(); }
 
+void* vmx_cuda_host_alloc(size_t bytes) { return cudaHostAllocate(bytes); }
+
+void vmx_cuda_host_free(void* buffer) { cudaHostRelease(buffer); }
+
 const char* vmx_cuda_backend_name(int backend)
 {
     switch (backend) {

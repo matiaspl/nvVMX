@@ -16,6 +16,13 @@ void set_zigzag(const uint8_t* zigzag); // 64 bytes
 bool device_available();
 int  device_count();
 
+// Page-locked host memory. A caller's frame buffer that is pageable forces the
+// driver to stage every upload and download through its own pinned buffer,
+// which is what makes the library's cudaMemcpyAsync on it block; see
+// docs/optimisation-plan.md item 6.
+void* host_alloc(size_t bytes);
+void  host_free(void* p);
+
 // --- colour conversion (packed -> planar) ---------------------------------
 struct PlanarYUV {
     uint16_t* y; int yStride;

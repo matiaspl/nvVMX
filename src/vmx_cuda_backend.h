@@ -113,4 +113,8 @@ public:
 std::unique_ptr<CudaBackend> createCudaBackend(Codec& codec, int width, int height, int planes);
 int cudaDeviceCount();
 
+// Page-locked host memory for callers, nullptr without a usable device.
+void* cudaHostAllocate(size_t bytes);
+void  cudaHostRelease(void* p);
+
 } // namespace vmx

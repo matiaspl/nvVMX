@@ -452,6 +452,18 @@ int device_count()
     return n;
 }
 
+void* host_alloc(size_t bytes)
+{
+    void* p = nullptr;
+    if (!bytes || cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) return nullptr;
+    return p;
+}
+
+void host_free(void* p)
+{
+    if (p) cudaFreeHost(p);
+}
+
 namespace {
 
 inline dim3 grid_pairs(int width, int height, int tx, int ty)

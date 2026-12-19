@@ -1185,4 +1185,11 @@ std::unique_ptr<CudaBackend> createCudaBackend(Codec& codec, int width, int heig
 
 int cudaDeviceCount() { return cuda::device_count(); }
 
+void* cudaHostAllocate(size_t bytes)
+{
+    return cuda::device_available() ? cuda::host_alloc(bytes) : nullptr;
+}
+
+void cudaHostRelease(void* p) { cuda::host_free(p); }
+
 } // namespace vmx

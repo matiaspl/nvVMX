@@ -412,6 +412,16 @@ one-frame encoding and decoding through the libavcodec API.
   replaces with the decode.
 * Ten-bit 4:2:0 cannot be handed over in CUDA memory yet (`p010`, `p016`,
   `p216`): see `docs/optimisation-plan.md` item 27.
+* For a caller that keeps its frames in host memory, the copies cost about what
+  the kernels do -- 3.47 ms against 3.59 ms a 2160p frame -- and 96% of that is
+  the frame itself, not the packet: the 33 MB source upload at 1998 µs and the
+  33 MB download at 1258, against ~8 µs for a packet section. Handing over CUDA
+  memory skips both. A caller that cannot should allocate its frame buffers
+  with `vmx_cuda_host_alloc()`: a pageable buffer makes the driver stage every
+  transfer through a pinned one of its own, and page-locking the caller's side
+  is worth 12-17% on encode and about 7% on decode. The FFmpeg wrapper cannot
+  use it -- its buffers come from FFmpeg -- which is what `-hwaccel cuda` is
+  for. See `docs/benchmarks/2026-12-19-rtx4000ada-host-copies.md`.
 * With both ends of the round trip gone, what is left of a frame is kernels.
   Both transform kernels spent their time addressing a 256-byte table rather
   than transforming: a `__constant__` read with a lane-dependent index is

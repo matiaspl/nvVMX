@@ -160,7 +160,7 @@ caps three of the six encode cases.
    case with least to gain: FFmpeg's own rawvideo floor is 89.4 fps against the
    new encode's 71.4, so item 30 applies there. Item 1 has since measured the
    kernels it added: 0.026-0.274 ms a frame, at most 2% of one.
-4. [ ] **One synchronisation per frame on the host-output encode path**
+4. [~] **One synchronisation per frame on the host-output encode path**
    (nvProRes 16). `vmx_cuda_encode_*` followed by `vmx_cuda_save` -- the path
    the FFmpeg encoder uses -- goes through
    [`runEntropyEncode`](../src/cuda/vmx_backend_cuda.cpp): lengths to the host,
@@ -175,11 +175,29 @@ caps three of the six encode cases.
    builds the finished packet on the device with `k_packet_layout` and
    `k_pack_payload`. It needs a page-locked host destination and one
    device-to-host copy.
-5. [ ] **Stop reallocating `dStaging_` inside the frame loop.** When a frame's
+
+   Measured 2026-12-19 ([host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)) and **bounded, not done**. Only the synchronous API
+   reaches this path: the FFmpeg encoder calls `vmx_cuda_encode_submit_*` and
+   `vmx_cuda_encode_retrieve` whenever `async_depth > 1`, and those already go
+   through `encode_packet`. `vmx_cuda_save`, where the remaining host passes
+   land, is 0.15 ms at 1080p and 0.80 ms at 2160p; a 2160p depth-1 encode frame
+   is 4.08 ms against 2.14 ms of kernels and 2.00 ms of source upload, so there
+   is little left for them to be hiding in. Worth doing only if the synchronous
+   API matters to a caller.
+5. [~] **Stop reallocating `dStaging_` inside the frame loop.** When a frame's
    payload exceeds the staging capacity, `runEntropyEncode` calls `cudaFree`
    and `cudaMalloc` mid-stream, which synchronises the whole device. Size it
    from the worst case, or grow it out of band.
-6. [ ] **Page-locked allocation and zero-copy packets** (nvProRes 15, 31).
+
+   Measured 2026-12-19 ([host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)): **it does not fire in steady state.** `cudaMalloc`
+   is called 34 times over a 20-frame run and 34 times over an 80-frame run --
+   identical, so all of them are startup; the staging grows to the stream's
+   worst case and stays. Still a real jitter hazard, since a sudden jump in
+   packet size calls `cudaFree` mid-stream at about 244 µs a call and that
+   synchronises the whole device, but not a throughput item and invisible to
+   any steady benchmark. A one-line fix whenever something else touches that
+   allocation.
+6. [~] **Page-locked allocation and zero-copy packets** (nvProRes 15, 31).
    A `vmx_cuda_host_alloc` for callers, and an entry point that hands back the
    page-locked buffer the GPU wrote (with padding and a pool, released from any
    thread) instead of copying. The FFmpeg encoder currently calls
@@ -188,13 +206,42 @@ caps three of the six encode cases.
    measured 50-53 -> 65-68 fps on noisy 2160p 4444 from this. Note their
    caveat: a large-packet stream pays a one-off ~24 ms per slot for its
    page-locked buffer, which short runs will show.
-7. [ ] **Decoder input without the host shuffling** (nvProRes 20).
+
+   **The allocator half is done** ([host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)). `vmx_cuda_host_alloc` and
+   `vmx_cuda_host_free` give a caller page-locked frame memory without it
+   linking the CUDA runtime, behind the same backend seam as
+   `vmx_cuda_device_count`, with a stub returning `NULL` in a CPU-only build so
+   a caller falls back to its own allocation. A pageable caller buffer is what
+   forces the driver to stage every transfer and makes the library's
+   `cudaMemcpyAsync` block, and nothing inside the library can fix it. Worth
+   **+16.7% encode and +6.7% decode at 1080p, +11.7% and +6.5% at 2160p**,
+   with the packet and the decoded pixels identical either way. Encode gains
+   more because the source frame is both the larger copy and the slower one
+   (16.6 GB/s up against 26.4 down).
+
+   It helps callers that own their frame buffers, which is the library's own
+   consumers. It does not help the FFmpeg wrapper, whose input is FFmpeg's
+   frame and whose packet comes from `ff_get_encode_buffer`; the wrapper's
+   route to the same win is the device-memory path it already has. The
+   zero-copy half -- handing back the buffer the GPU wrote instead of copying
+   out of it -- is untouched.
+7. [~] **Decoder input without the host shuffling** (nvProRes 20).
    `Codec::load` ([src/vmx_codec.cpp:433](../src/vmx_codec.cpp)) copies each
    slice's DC and AC into per-slice `std::vector`s, and then
    [`runEntropyDecode`](../src/cuda/vmx_backend_cuda.cpp) copies those into
    fresh `dcBuf` and `acBuf` vectors and uploads them: two full host copies of
    the packet and about 140 allocations before any GPU work, every frame.
    Upload the packet once and pass per-slice offsets.
+
+   **Already done for the path that matters** ([host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)). `Codec::load` takes a
+   `copyPayload` flag, and `submit_decode` -- behind every
+   `vmx_cuda_decode_submit_*` -- passes `false`, records per-slice spans into
+   the caller's own buffer and hands the packet to `runEntropyDecodeSpans` as
+   it stands. The FFmpeg decoder uses that whenever `async_depth > 1`. What is
+   left is `vmx_cuda_load`, which still passes `true` and then has
+   `runEntropyDecode` gather the per-slice vectors back into one buffer: two
+   host copies, on the synchronous path only, bounded by that call's 0.39 ms at
+   1080p and 2.11 ms at 2160p.
 
 ## Entropy coding
 
@@ -546,7 +593,8 @@ Not performance, but found here and worth recording.
 
 30. [x] **`k_packet_layout` ran on one thread.** Found while measuring item
     29 and covered by no item in this plan. Profiled and fixed 2026-12-19
-    ([packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md)).
+    ([packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md),
+[host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)).
 
     `launch_pack_packet` launches it `<<<1, 1>>>`: one thread, on a GPU with 48
     SMs and 192 schedulers. Its comment says "only the prefix calculation is
@@ -622,9 +670,25 @@ Not performance, but found here and worth recording.
     reports at the smallest test size will mask a real one. A `cudaMemsetAsync`
     at allocation, or a narrower copy, closes it.
 
+33. [x] **The copies that cost are the frame, not the packet.** Found while
+    measuring items 4-7 and the reason three of them turned out bounded. Every
+    memcpy in a 2160p frame, grouped by size: the 33.18 MB source frame at
+    1998 µs, the 33.18 MB decoded frame at 1258 µs, and the ~1.6 MB packet
+    sections at 8 µs each. The frame is **96% of all copy time**; the packet,
+    which is what items 4, 6 and 7 are about, is about 50 µs a frame each way.
+
+    Copy time in total (3472 µs) does rival kernel time (3593 µs) at 2160p,
+    which is what this section claimed, and it barely moves with queue depth --
+    2040 µs of upload at depth 1 against 2093 at depth 3 -- so it is the part
+    of the frame that frames in flight cannot hide. But the fix for it is items
+    21 and 26, already done: a caller that hands over device memory skips both
+    big copies. For a caller that cannot, item 6's allocator is the rest of the
+    answer.
+
 ## Suggested order
 
-Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26 and 28-30
+Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26, 28-30, 33
+and the measurement of 4-7
 ([baseline](benchmarks/2026-12-16-rtx4000ada-baseline.md),
 [encode](benchmarks/2026-12-16-rtx4000ada-warp-entropy-encode.md),
 [decode](benchmarks/2026-12-16-rtx4000ada-decode-reader.md),
@@ -633,19 +697,24 @@ Revised 2026-12-19, after items 1, 3, 8-10, 12, 14, 18, 20, 21, 26 and 28-30
 [planar device decode](benchmarks/2026-12-17-rtx4000ada-device-planar-decode.md),
 [per-codeword cost](benchmarks/2026-12-17-rtx4000ada-codeword-cost.md),
 [transform tables](benchmarks/2026-12-19-rtx4000ada-transform-tables.md),
-[packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md)).
+[packet layout](benchmarks/2026-12-19-rtx4000ada-packet-layout.md),
+[host copies](benchmarks/2026-12-19-rtx4000ada-host-copies.md)).
 
-1. Done: items 1, 3, 8, 9, 10, 12, 14, 18, 20, 21, 24, 25, 26, 28, 29 and 30;
-   item 2 in part. Items 19 and 24 were assessed and dropped without
-   implementing: both would cost less than the run-to-run spread. **Items 13,
-   15, 16 and 17 are dropped on measurement**, not deferred -- each has its
-   figures under its own entry.
-2. Items 4, 5, 6 and 7, moved up now that item 30 is done. Encode copies rival
-   encode kernels at 2160p 10-bit through FFmpeg (2.268 ms of copies against
-   2.240 ms of kernels), and unlike item 30 these are on the host's critical
-   path at every queue depth.
-3. **Item 31, the colour conversions**, which items 4-7 approach from the copy
-   side without touching the kernels.
+1. Done: items 1, 3, 8, 9, 10, 12, 14, 18, 20, 21, 24, 25, 26, 28, 29, 30 and
+   33; item 2 in part, and items 4-7 measured and partly done -- item 6's
+   allocator is in, item 7 was already in for the queued path, and items 4 and
+   5 are bounded and confined to the synchronous API. Items 19 and 24 were
+   assessed and dropped without implementing: both would cost less than the
+   run-to-run spread. **Items 13, 15, 16 and 17 are dropped on measurement**,
+   not deferred -- each has its figures under its own entry.
+2. **Item 31, the colour conversions.** `k_planar_to_bgra` is 17.3% of decode
+   kernel time at 2160p and `k_bgra_to_planar` 203 µs on the encode side, and
+   unlike the host items these are on every path at every queue depth. The
+   largest unexamined kernels now that item 30 is done.
+3. The rest of items 4-7, but only if the synchronous API matters to a caller:
+   each is now bounded by a measurement rather than a guess, and none of them
+   touches the queued path. Item 5 is a one-line memset and should ride along
+   with whatever next touches that allocation.
 4. The entropy decoder, for a third time, only with a different lever. It is
    51-88% of decode kernel time now that the transform has moved out of the
    way, though item 30 is a warning about reading that figure as headroom --

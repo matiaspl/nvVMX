@@ -348,6 +348,54 @@ int benchmark()
 } // namespace
 
 #ifdef VMXCUDA_TESTS_DEVICE
+// vmx_cuda_host_alloc hands the caller page-locked frame memory so that the
+// library's uploads and downloads do not have to be staged through the driver's
+// own pinned buffer. It is a speed change only: encoding the same pixels from a
+// page-locked buffer must give the same packet, byte for byte, as from a
+// pageable one.
+static int checkHostAlloc(int w, int h)
+{
+    using Handle = std::unique_ptr<VMXCUDA, decltype(&vmx_cuda_destroy)>;
+    Handle enc(vmx_cuda_create_ex(w, h, 80, VMXCUDA_COLORSPACE_BT709, 4), vmx_cuda_destroy);
+    if (!enc || vmx_cuda_set_backend(enc.get(), VMXCUDA_BACKEND_CUDA)) {
+        fprintf(stderr, "  %4dx%-4d: cannot create a CUDA encoder\n", w, h);
+        return 1;
+    }
+    const size_t frameBytes = (size_t)w * h * 4;
+    uint8_t* pinned = (uint8_t*)vmx_cuda_host_alloc(frameBytes);
+    if (!pinned) {
+        fprintf(stderr, "  %4dx%-4d: vmx_cuda_host_alloc returned null\n", w, h);
+        return 1;
+    }
+    std::vector<uint8_t> paged;
+    fillBGRA(paged, w, h, 0);
+    memcpy(pinned, paged.data(), frameBytes);
+
+    std::vector<uint8_t> a(frameBytes), b(frameBytes);
+    int na = 0, nb = 0;
+    int failures = 0;
+    if (vmx_cuda_encode_bgra(enc.get(), paged.data(), w * 4, 0) != VMXCUDA_OK ||
+        (na = vmx_cuda_save(enc.get(), a.data(), (int)a.size())) <= 0 ||
+        vmx_cuda_encode_bgra(enc.get(), pinned, w * 4, 0) != VMXCUDA_OK ||
+        (nb = vmx_cuda_save(enc.get(), b.data(), (int)b.size())) <= 0) {
+        fprintf(stderr, "  %4dx%-4d: encode failed (%d, %d)\n", w, h, na, nb);
+        failures++;
+    } else if (na != nb || !std::equal(a.begin(), a.begin() + na, b.begin())) {
+        fprintf(stderr, "  %4dx%-4d: page-locked input gave a different packet (%d vs %d)\n",
+                w, h, na, nb);
+        failures++;
+    }
+    vmx_cuda_host_free(pinned);
+    vmx_cuda_host_free(nullptr);        // must be a no-op
+    if (vmx_cuda_host_alloc(0)) {
+        fprintf(stderr, "  %4dx%-4d: a zero-byte allocation returned a pointer\n", w, h);
+        failures++;
+    }
+    printf("  %4dx%-4d: packet %d bytes, page-locked input %s\n",
+           w, h, na, failures ? "DIFFERS" : "identical");
+    return failures;
+}
+
 // The packet layout kernel's failure paths. It reports a packet that did not
 // fit by writing a length of zero, and the caller turns that into
 // ERR_BUFFER_OVERFLOW; a capacity that is enough must still give the same bytes
@@ -568,6 +616,12 @@ int main(int argc, char** argv)
         static const struct { int w, h; } sizes[] = {{320, 240}, {1920, 1080}, {3840, 2160}};
         for (const auto& s : sizes) failures += checkPacketOverflow(s.w, s.h);
         printf(failures ? "OVERFLOW FAILURES: %d\n" : "packet buffer overflow OK\n", failures);
+        if (failures) return 1;
+
+        printf("== page-locked host buffers ==\n");
+        failures = 0;
+        for (const auto& sz : sizes) failures += checkHostAlloc(sz.w, sz.h);
+        printf(failures ? "HOST ALLOC FAILURES: %d\n" : "page-locked host buffers OK\n", failures);
         if (failures) return 1;
     }
 #endif
